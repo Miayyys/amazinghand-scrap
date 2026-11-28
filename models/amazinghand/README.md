@@ -14,13 +14,14 @@
 
 ## 相对上游的修改
 
-- 碰撞体：上游只有视觉网格（`contype=0`）。手掌加了一个盒子 `col_palm`，每根手指的近节、远节各加一个胶囊体 `col_finger{k}_{proximal,distal}`。它们都由 MuJoCo 按对应外壳网格的包围盒自动拟合（编译器开了 `fitaabb`），不改变质量和惯量。
-- 手指 1–3 的近节和手掌之间排除了接触：`col_palm` 的包围盒覆盖了近节根部的装配位置。
+- 碰撞体：上游只有视觉网格（`contype=0`）。每根手指的近节、远节各加一个胶囊体 `col_finger{k}_{proximal,distal}`，由 MuJoCo 按对应外壳网格的包围盒自动拟合（编译器开了 `fitaabb`），不改变质量和惯量。
+- 手掌、手背外壳：上游 MJCF 没有，真机上装着。网格来自上游 `cad/stl/Amazing Hand Parts - R-Palm_Shell.stl` / `R-Top_Shell.stl`（`assets/r_palm_shell.stl`、`r_top_shell.stl`），和手掌板在同一坐标系（毫米，`scale=0.001`），所以直接用手掌板的位姿。手掌碰撞体 `col_palm` 是手掌外壳的凸包（`maxhullvert=64`）；手背外壳只做视觉。手掌外壳从手腕到手指是个斜坡（凸出约 36 mm 降到约 7 mm），手心朝上时物体会滚向手指。
+- 手指 1–3 的近节和手掌之间排除了接触：`col_palm` 覆盖了近节根部的装配位置。
 
 ## 场景
 
 - `scene.xml`：上游的场景，手竖直放置，带 mink IK 用的指尖目标点。
-- `scene_palm_up.xml`：手内转动用的场景。用 `attach` 把整只手挂到绕 y 轴转了 -90° 的安装座上，手心朝上、手指朝 -x；手掌上放一个 30 g 的圆柱（半径 20 mm、长 80 mm），轴沿 y 方向。
+- `scene_palm_up.xml`：手内转动用的场景。用 `attach` 把整只手挂到绕 y 轴转了 -90° 的安装座上，手心朝上、手指朝 -x；手掌上放一个 30 g 的圆柱（半径 20 mm、长 80 mm），轴沿 y 方向。手指弯 0–45° 时，圆柱会停在手掌外壳斜坡和手指之间。
 - 舵机和连杆参数（2026-11-28 用真机激励数据辨识，`scripts/identify_servo.py`）：
   - 新增默认类 `scs0009`，8 个舵机关节和执行器都用它。模型是 `τ = clip(kp·e − kv·q̇, ±forcerange) − damping·q̇ − 摩擦`：
     kp=2.06、kv=0.0473、forcerange=±0.0974 N·m、damping=0.00926、armature=2.81e-4、frictionloss=0.0174。

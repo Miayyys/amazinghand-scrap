@@ -23,7 +23,9 @@
       <attach model="hand" body="r_wrist_interface" prefix=""/>
     </body>
 
-    <body name="object" pos="-0.06 -0.005 0.19">
+    <!-- 手掌外壳从手腕往手指方向是下坡，物体会滚向手指；手指需要弯一些（约 0–45°）才能接住。
+         y 偏向远离拇指的一侧，避免加载时和竖着的拇指相交。 -->
+    <body name="object" pos="-0.08 -0.015 0.23">
       <freejoint name="object"/>
       <geom name="object" type="cylinder" size="0.02 0.04" quat="0.7071068 0.7071068 0 0"
         mass="0.03" rgba="0.9 0.6 0.2 1" friction="1 0.005 0.0001"/>

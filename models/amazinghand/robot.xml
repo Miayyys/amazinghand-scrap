@@ -53,7 +53,7 @@
   <!-- Additional additional.xml -->
   <contact>
     <!-- <exclude name="exclude0" body1="torso" body2="sts32155"/> -->
-    <!-- 手指 1-3 的近节根部装在手掌板上，col_palm 的包围盒覆盖了这一段，排除两者之间的接触 -->
+    <!-- 手指 1-3 的近节根部装在手掌上，col_palm（手掌外壳的凸包）覆盖了这一段，排除两者之间的接触 -->
     <exclude body1="r_wrist_interface" body2="parallel_pin_2_x_16__da4b7ddbe9d803fe3fbc70f2e822b99b"/>
     <exclude body1="r_wrist_interface" body2="parallel_pin_2_x_16__da4b7ddbe9d803fe3fbc70f2e822b99b_2"/>
     <exclude body1="r_wrist_interface" body2="parallel_pin_2_x_16__da4b7ddbe9d803fe3fbc70f2e822b99b_3"/>
@@ -71,7 +71,10 @@
       <geom type="mesh" class="visual" pos="-0.0115 0.0245 0.1022" quat="0.5 0.5 -0.5 -0.5" mesh="finger_frame_1" material="finger_frame_1_material"/>
       <!-- Part r_hand_plate -->
       <geom type="mesh" class="visual" pos="-0.0115 0.0245 0.1022" quat="0.5 0.5 -0.5 -0.5" mesh="r_hand_plate" material="r_hand_plate_material"/>
-      <geom type="box" name="col_palm" class="collision" pos="-0.0115 0.0245 0.1022" quat="0.5 0.5 -0.5 -0.5" mesh="r_hand_plate"/>
+      <!-- 手掌、手背外壳：上游 MJCF 没有，来自上游 cad/stl（R-Palm_Shell、R-Top_Shell），与手掌板同一坐标系（毫米） -->
+      <geom type="mesh" class="visual" pos="-0.0115 0.0245 0.1022" quat="0.5 0.5 -0.5 -0.5" mesh="r_palm_shell" material="r_hand_plate_material"/>
+      <geom type="mesh" class="visual" pos="-0.0115 0.0245 0.1022" quat="0.5 0.5 -0.5 -0.5" mesh="r_top_shell" material="r_hand_plate_material"/>
+      <geom type="mesh" name="col_palm" class="collision" pos="-0.0115 0.0245 0.1022" quat="0.5 0.5 -0.5 -0.5" mesh="r_palm_shell"/>
       <!-- Part scs0009_2 -->
       <geom type="mesh" class="visual" pos="-0.00443741 0.0191037 0.019125" quat="0.579228 -0.579228 0.40558 -0.40558" mesh="scs0009" material="scs0009_material"/>
       <!-- Part finger_frame_2 -->
@@ -681,6 +684,8 @@
     </body>
   </worldbody>
   <asset>
+    <mesh file="r_palm_shell.stl" scale="0.001 0.001 0.001" maxhullvert="64"/>
+    <mesh file="r_top_shell.stl" scale="0.001 0.001 0.001"/>
     <mesh file="proximal_shell.stl"/>
     <mesh file="link.stl"/>
     <mesh file="spacer.stl"/>
