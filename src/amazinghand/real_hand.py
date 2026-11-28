@@ -70,39 +70,67 @@ class RealHand:
         self.set_torque(True)
         return raw - self.middle
 
-    def move_to(
+    def track(
         self,
-        target: np.ndarray,
-        duration: float,
+        cmds: np.ndarray,
         rate_hz: float = 50.0,
         max_load: float = 600.0,
+        max_load_time: float = 0.3,
         max_track_err: float = np.deg2rad(40),
-    ) -> list[dict]:
-        """从当前位置线性插值到 target（相对中位，弧度），过程中监测负载和跟踪误差。返回日志。
+        read_load: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """按 rate_hz 依次下发 cmds（(T,8)，相对中位，弧度），每步读回位置和负载。
+
+        负载连续超过 max_load 达 max_load_time 秒，或跟踪误差超过 max_track_err，就关扭矩并抛 SafetyStop。
+        返回日志数组，时间都相对开始时刻（秒）：
+          t_cmd   (T,)   写指令前的时间
+          t_read  (T,2)  读位置开始、结束的时间
+          cmd     (T,8)  实际下发的指令
+          q       (T,8)  读到的位置
+          load    (T,8)  读到的负载（read_load=False 时为 NaN）
+        """
+        cmds = np.asarray(cmds, dtype=float)
+        T = len(cmds)
+        log = {
+            "t_cmd": np.zeros(T),
+            "t_read": np.zeros((T, 2)),
+            "cmd": cmds.copy(),
+            "q": np.full((T, 8), np.nan),
+            "load": np.full((T, 8), np.nan),
+        }
+        over = np.zeros(8)
+        t0 = time.perf_counter()
+        for k in range(T):
+            log["t_cmd"][k] = time.perf_counter() - t0
+            self._write_goal(cmds[k])
+            log["t_read"][k, 0] = time.perf_counter() - t0
+            q = self.read_positions()
+            log["t_read"][k, 1] = time.perf_counter() - t0
+            log["q"][k] = q
+            if read_load:
+                log["load"][k] = self.read_loads()
+                over = np.where(np.abs(log["load"][k]) > max_load, over + 1.0 / rate_hz, 0.0)
+            err = np.abs(q - cmds[k])
+            if over.max() >= max_load_time or err.max() > max_track_err:
+                self.set_torque(False)
+                raise SafetyStop(
+                    f"步 {k}/{T}: 负载 {np.round(log['load'][k])}，跟踪误差(°) {np.round(np.rad2deg(err), 1)}"
+                )
+            sleep = t0 + (k + 1) / rate_hz - time.perf_counter()
+            if sleep > 0:
+                time.sleep(sleep)
+        return log
+
+    def move_to(self, target: np.ndarray, duration: float, rate_hz: float = 50.0, **safety) -> dict[str, np.ndarray]:
+        """从当前位置线性插值到 target（相对中位，弧度）。
 
         target 限制在 CMD_LIMIT 内；起点用当前读数，可以在 CMD_LIMIT 外。
         """
         target = np.clip(np.asarray(target, dtype=float), -CMD_LIMIT, CMD_LIMIT)
         start = self.read_positions()
         n = max(1, int(duration * rate_hz))
-        log = []
-        t0 = time.perf_counter()
-        for k in range(1, n + 1):
-            cmd = start + (target - start) * k / n
-            self._write_goal(cmd)
-            q = self.read_positions()
-            load = self.read_loads()
-            log.append({"t": time.perf_counter() - t0, "cmd": cmd, "q": q, "load": load})
-            err = np.abs(q - cmd)
-            if np.abs(load).max() > max_load or err.max() > max_track_err:
-                self.set_torque(False)
-                raise SafetyStop(
-                    f"步 {k}/{n}: 负载 {np.round(load)}，跟踪误差(°) {np.round(np.rad2deg(err), 1)}"
-                )
-            sleep = t0 + k / rate_hz - time.perf_counter()
-            if sleep > 0:
-                time.sleep(sleep)
-        return log
+        alpha = np.arange(1, n + 1)[:, None] / n
+        return self.track(start + (target - start) * alpha, rate_hz, **safety)
 
     def close(self) -> None:
         if self.torque_on:
