@@ -13,10 +13,10 @@ import mujoco
 import numpy as np
 from mujoco import sysid
 
+from amazinghand.finger_space import MOTOR_JOINTS
+
 ROOT = Path(__file__).resolve().parents[2]
 SCENE = ROOT / "models" / "amazinghand" / "scene.xml"
-
-MOTOR_JOINTS = [f"finger{f}_motor{m}" for f in range(1, 5) for m in (1, 2)]
 
 
 @dataclass

@@ -9,6 +9,9 @@ flex 正方向是往手心弯，abd 正方向在食指、中指、无名指上�
 
 import numpy as np
 
+# 8 个舵机关节（也是执行器）的名字，按仿真执行器顺序。
+MOTOR_JOINTS = [f"finger{f}_motor{m}" for f in range(1, 5) for m in (1, 2)]
+
 # 安全工作范围（弧度），参照官方 demo 用过的姿态：张开 flex=-35°，握拳 flex=90°。
 FLEX_RANGE = np.deg2rad([-35.0, 90.0])
 ABD_RANGE = np.deg2rad([-20.0, 20.0])
