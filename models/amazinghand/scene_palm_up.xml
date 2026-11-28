@@ -1,5 +1,6 @@
 <mujoco model="amazinghand_palm_up">
-  <!-- 手心朝上的手内转动场景。robot.xml 里手心朝 +x、手指朝 +z；
+  <!-- 手心朝上的手内转动场景，和真机一致：官方底座侧放在桌面上（用书或木块卡住），
+       手腕轴线水平、离桌面 73 mm。robot.xml 里手心朝 +x、手指朝 +z；
        安装座绕 y 轴转 -90°，让手心朝世界 +z，手指朝 -x。 -->
   <option timestep="0.002" cone="elliptic" impratio="10"/>
 
@@ -19,16 +20,16 @@
     <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
 
-    <body name="hand_mount" pos="0 0 0.15" quat="0.7071068 0 -0.7071068 0">
+    <body name="hand_mount" pos="0 0 0.073" quat="0.7071068 0 -0.7071068 0">
       <attach model="hand" body="r_wrist_interface" prefix=""/>
     </body>
 
-    <!-- 手掌外壳从手腕往手指方向是下坡，物体会滚向手指；手指需要弯一些（约 0–45°）才能接住。
-         y 偏向远离拇指的一侧，避免加载时和竖着的拇指相交。 -->
-    <body name="object" pos="-0.08 -0.015 0.23">
+    <!-- 物体：空的塑料药瓶，直径约 51 mm、高 65 mm，质量估计 20 g（没称过），薄壁所以用 shellinertia。
+         手掌外壳从手腕往手指方向是下坡；四指弯 20–30° 时药瓶会立在手心、靠着手指，倾斜约 20°。 -->
+    <body name="object" pos="-0.075 -0.012 0.17">
       <freejoint name="object"/>
-      <geom name="object" type="cylinder" size="0.02 0.04" quat="0.7071068 0.7071068 0 0"
-        mass="0.03" rgba="0.9 0.6 0.2 1" friction="1 0.005 0.0001"/>
+      <geom name="object" type="cylinder" size="0.0255 0.0325" shellinertia="true"
+        mass="0.02" rgba="0.9 0.6 0.2 1" friction="0.6 0.005 0.0001"/>
     </body>
   </worldbody>
 </mujoco>
