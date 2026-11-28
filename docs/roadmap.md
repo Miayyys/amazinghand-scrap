@@ -21,6 +21,9 @@
 - 验证并联闭链在 MuJoCo Warp 里能正常跑，速度也可以接受。
 - 参考 Playground 里 SO-101 的系统辨识和 sim2real 流程。SO-101 用的也是飞特舵机，舵机驱动用 `rustypot`。
 
+**进展（2026-11-28）**：模型、碰撞体、真机控制、舵机编号映射都已完成；舵机参数已辨识并写进模型，指令延迟约 20 ms，
+仿真与真机关节曲线的误差约 1.1°（验证集）。细节见 `models/amazinghand/README.md`。
+
 ### 阶段 2：在仿真里训练 RL
 
 - 在 MuJoCo Playground 里搭手内旋转环境：物理仿真用 MuJoCo Warp（GPU 并行），训练用 rsl-rl 的 PPO（基于 PyTorch）。

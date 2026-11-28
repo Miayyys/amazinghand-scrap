@@ -21,3 +21,10 @@
 
 - `scene.xml`：上游的场景，手竖直放置，带 mink IK 用的指尖目标点。
 - `scene_palm_up.xml`：手内转动用的场景。用 `attach` 把整只手挂到绕 y 轴转了 -90° 的安装座上，手心朝上、手指朝 -x；手掌上放一个 30 g 的圆柱（半径 20 mm、长 80 mm），轴沿 y 方向。
+- 舵机和连杆参数（2026-11-28 用真机激励数据辨识，`scripts/identify_servo.py`）：
+  - 新增默认类 `scs0009`，8 个舵机关节和执行器都用它。模型是 `τ = clip(kp·e − kv·q̇, ±forcerange) − damping·q̇ − 摩擦`：
+    kp=2.06、kv=0.0473、forcerange=±0.0974 N·m、damping=0.00926、armature=2.81e-4、frictionloss=0.0174。
+    forcerange/damping ≈ 10.5 rad/s，与 SCS0009 规格的空载速度 10.47 rad/s 吻合；力矩约为规格堵转扭矩的 43%。
+  - 被动连杆关节（`mjcf` 类）：armature=0、frictionloss=0.0379。上游是 0.005 / 0.1，让手指的等效惯量大了约两个数量级。
+  - 指令到舵机还有约 **20 ms 延迟**，不在 MJCF 里，仿真和 RL 环境要自己加。
+  - 拟合误差：训练 1.2°，验证（多正弦段，没参与拟合）1.1°。没建模的部分：真机个别舵机有 1–2° 的稳态误差（死区加连杆预紧）。
