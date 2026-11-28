@@ -1,7 +1,12 @@
 """真机 AmazingHand（右手，8 个 SCS0009 舵机）的底层控制。
 
 角度约定：对外接口一律用"相对中位"的弧度，和仿真里 finger{k}_motor{j} 关节角的零点、方向一致。
-发给舵机的角度 = 中位 + 相对角。舵机 1..8 依次是食指、中指、无名指、拇指的 motor1/motor2。
+发给舵机的角度 = 中位 + 相对角。
+
+顺序约定：对外的 8 维向量按仿真执行器顺序排列，
+即 [finger1_motor1, finger1_motor2, ..., finger4_motor2]，finger1..4 = 食指、中指、无名指、拇指。
+真机舵机 ID 的接法不同（正对手掌从右往左：拇指 1/2、食指 3/4、中指 5/6、无名指 7/8），
+由 SERVO_IDS 做映射。
 """
 
 from __future__ import annotations
@@ -11,10 +16,11 @@ import time
 import numpy as np
 from rustypot import Scs0009PyController
 
-SERVO_IDS = list(range(1, 9))
+# 按仿真执行器顺序排列的舵机 ID：食指、中指、无名指、拇指，每根手指 (motor1, motor2)。
+SERVO_IDS = [3, 4, 5, 6, 7, 8, 1, 2]
 
-# 各舵机的中位标定（度），来自官方 PythonExample 的 MiddlePos 标定流程。
-MIDDLE_POS_DEG = np.array([-3, 6, 2, 0, 0, 0, -4, 8], dtype=float)
+# 各舵机的中位标定（度），按舵机 ID 1..8 排列，来自官方 PythonExample 的 MiddlePos 标定流程。
+MIDDLE_POS_DEG_BY_ID = np.array([-3, 6, 2, 0, 0, 0, -4, 8], dtype=float)
 
 # 相对中位的目标范围（弧度），和仿真里 motor 关节的 range 一致。
 CMD_LIMIT = np.pi / 2
@@ -33,7 +39,7 @@ class SafetyStop(RuntimeError):
 class RealHand:
     def __init__(self, port: str = "/dev/ttyACM0", baudrate: int = 1_000_000, timeout: float = 0.05):
         self.c = Scs0009PyController(serial_port=port, baudrate=baudrate, timeout=timeout)
-        self.middle = np.deg2rad(MIDDLE_POS_DEG)
+        self.middle = np.deg2rad(MIDDLE_POS_DEG_BY_ID[np.array(SERVO_IDS) - 1])
         self.torque_on = False
 
     # ---- 读 ----

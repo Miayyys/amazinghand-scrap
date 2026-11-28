@@ -25,7 +25,7 @@ PyTorch 用 pip 包自带的 CUDA 库，不用系统的 `/opt/cuda`。软件栈�
 
 ## 真机
 
-- 右手，8 个 SCS0009 舵机，串口 `/dev/ttyACM0`，1 Mbps。舵机 1–8 依次是食指、中指、无名指、拇指的 motor1/motor2，对应仿真的 `finger1`–`finger4`。
+- 右手，8 个 SCS0009 舵机，串口 `/dev/ttyACM0`，1 Mbps。正对手掌从右往左，舵机 1/2 是拇指、3/4 食指、5/6 中指、7/8 无名指，奇数号是 motor1。仿真里 `finger1`–`finger4` 依次是食指、中指、无名指、拇指；`real_hand.py` 的对外接口按仿真顺序排列，用 `SERVO_IDS` 映射到舵机 ID。
 - 对外接口一律用相对中位的弧度，零点和方向与仿真的 motor 关节一致。中位标定在 `real_hand.py` 的 `MIDDLE_POS_DEG`。
 - SCS0009 不支持 sync read，只能逐个读；sync write 可以用。
 - 使能扭矩前必须先把目标位置写成当前位置（`RealHand.enable_holding`），否则舵机会全速冲向寄存器里的旧目标。
