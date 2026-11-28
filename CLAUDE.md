@@ -18,7 +18,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 PyTorch 用 pip 包自带的 CUDA 库，不用系统的 `/opt/cuda`。软件栈和原因见 `docs/roadmap.md`。
 
-还没有代码。等有了代码和测试，再在这里补充测试命令和整体架构。
+## 代码结构
+
+- `models/amazinghand/`：MuJoCo 模型。上游原样导入后再修改，改动记在该目录的 `README.md` 和 git 历史里。
+- `src/amazinghand/`：Python 包（`uv sync` 会以可编辑方式安装）。`real_hand.py` 是真机底层控制。
+
+## 真机
+
+- 右手，8 个 SCS0009 舵机，串口 `/dev/ttyACM0`，1 Mbps。舵机 1–8 依次是食指、中指、无名指、拇指的 motor1/motor2，对应仿真的 `finger1`–`finger4`。
+- 对外接口一律用相对中位的弧度，零点和方向与仿真的 motor 关节一致。中位标定在 `real_hand.py` 的 `MIDDLE_POS_DEG`。
+- SCS0009 不支持 sync read，只能逐个读；sync write 可以用。
+- 使能扭矩前必须先把目标位置写成当前位置（`RealHand.enable_holding`），否则舵机会全速冲向寄存器里的旧目标。
+- 让真机动之前先告诉用户要做什么。
 
 ## 代码版本规范
 
