@@ -203,6 +203,10 @@ class HandoverDevice(sim_device.Device):
       用时 seg_dur[k]，手心参考点从 wp_pos[k] 走到 wp_pos[k+1]，姿态从 wp_quat[k] 转到 wp_quat[k+1]。
       位姿都以手心参考点为准，转动也绕手心。
     参数由 GraspResetter 在每个回合开始时写入。
+
+    时间用本回合自己的时钟（仿真时间减去 t_offset）：rsl-rl 开训时会把各世界的回合时间随机拨到
+    0–8 秒之间（让重置错开），仿真时间会突然往前跳。直接用仿真时间的话，手座会从原位一下被拽到
+    搬运轨迹中间，物理会炸。检测到往前跳就把跳过的部分记进 t_offset，轨迹照样从头开始。
     """
 
     def __init__(self, *, name: str = "", n_waypoints: int = N_WAYPOINTS):
@@ -237,7 +241,8 @@ class HandoverDevice(sim_device.Device):
         self.level = torch.zeros((n, 1), device=dev)  # 课程等级，只用来记录
         self.severity = torch.zeros((n, 1), device=dev)  # 本回合搬运强度 0–1，越猛"握住"的分越高
         self.max_angle = torch.zeros((n,), device=dev)  # 本回合各位姿相对竖直的最大转角（弧度），评估用
-        self.last_t = torch.zeros((n,), device=dev)  # 最近一个子步的时间；重置时据此判断上个回合有没有撑满
+        self.last_t = torch.zeros((n,), device=dev)  # 最近一个子步的仿真时间；重置时据此判断上个回合有没有撑满
+        self.t_offset = torch.zeros((n,), device=dev)
         self._phase = torch.zeros((n, 1), device=dev)
         self._ar = torch.arange(n, device=dev)
 
@@ -256,8 +261,12 @@ class HandoverDevice(sim_device.Device):
                                                     d.mocap_quat[:, self._holder])
 
     def _apply(self, data) -> None:
-        t = data.time.to(self.t_release.dtype)
-        self.last_t.copy_(t)  # 要拷贝：data.time 是 float32 时 .to() 返回的就是它本身，重置时会被清零
+        sim_t = data.time.to(self.t_release.dtype)
+        jump = sim_t - self.last_t
+        self.t_offset = torch.where(jump < -1e-6, 0.0, self.t_offset)  # 时间倒退：世界重置了
+        self.t_offset = self.t_offset + torch.where(jump > 0.01, jump, 0.0)  # 往前跳：回合时间被随机拨过
+        self.last_t.copy_(sim_t)  # 要拷贝：data.time 是 float32 时 .to() 返回的就是它本身，重置时会被清零
+        t = sim_t - self.t_offset
         data.eq_active[:, self._eq] = t < self.t_release
         tau = t - self.t_carry
         seg = ((tau[:, None] >= self.seg_start).sum(1) - 1).clamp(0, self._k - 1)
