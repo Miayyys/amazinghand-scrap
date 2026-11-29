@@ -1,8 +1,8 @@
-"""评估抓取策略：每个世界跑一个完整回合，按物体种类、甩动强度统计掉落率，可选录视频。
+"""评估抓取策略：每个世界跑一个完整回合，按物体种类、搬运强度统计掉落率，可选录视频。
 
-用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--shake-level 1.0] [--video out.mp4]
+用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--level 1.0] [--video out.mp4]
 检查点可以是文件或目录（取最新的）。视频是前 4 个世界拼在一起。
---shake-level 固定甩动课程等级（每回合强度在 [0, level] 里均匀取），默认 1 即最强一档。
+--level 固定搬运课程等级（每回合强度在 [0, level] 里均匀取），默认 1 即最强一档。
 """
 
 import argparse
@@ -25,7 +25,7 @@ from amazinghand import grasp_env
 from amazinghand.grasp_mdp import finger_contacts
 from amazinghand.grasp_objects import KINDS, object_library
 
-PHASES = ("松手前", "松手后、甩动前", "甩动中")
+PHASES = ("松手前", "松手后、搬运前", "搬运中")
 RENDER_FIELDS = ("geom_size", "geom_pos", "geom_quat", "geom_rgba", "geom_rbound", "geom_aabb")
 
 
@@ -49,7 +49,6 @@ class Renderer:
         self.data = mujoco.MjData(self.model)
         self.r = mujoco.Renderer(self.model, size, size)
         self.cam = mujoco.MjvCamera()
-        self.cam.lookat[:] = [0.04, 0.0, 0.2]
         self.cam.distance, self.cam.azimuth, self.cam.elevation = 0.45, 150.0, -15.0
         self.frames = []
 
@@ -65,13 +64,14 @@ class Renderer:
             d.mocap_pos[:] = s.data.mocap_pos[w].cpu().numpy()
             d.mocap_quat[:] = s.data.mocap_quat[w].cpu().numpy()
             mujoco.mj_forward(m, d)
+            self.cam.lookat[:] = d.site("palm").xpos  # 镜头跟着手心，搬运时手不会出画
             self.r.update_scene(d, self.cam)
             row.append(self.r.render())
         self.frames.append(np.concatenate(row, 1))
 
 
-def load_env_and_policy(ckpt: str, nworld: int, shake_level: float, device: str = "cuda:0"):
-    """建环境、加载策略，并把甩动课程固定在 shake_level。ckpt 可以是文件或目录（取最新的）。"""
+def load_env_and_policy(ckpt: str, nworld: int, level: float, device: str = "cuda:0"):
+    """建环境、加载策略，并把搬运课程固定在 level。ckpt 可以是文件或目录（取最新的）。"""
     path = Path(ckpt)
     if path.is_dir():
         path = Path(checkpoint.get_latest_checkpoint(path))
@@ -84,7 +84,7 @@ def load_env_and_policy(ckpt: str, nworld: int, shake_level: float, device: str 
     runner.load(str(path), map_location=device)
     reaf = env.unwrapped
     resetter = next(r for r in reaf._environment_reset._resetters if isinstance(r, grasp_env.GraspResetter))
-    resetter.level, resetter.adaptive = shake_level, False
+    resetter.level, resetter.adaptive = level, False
     return path, env, runner.get_inference_policy(device=device)
 
 
@@ -93,11 +93,11 @@ def main() -> None:
     ap.add_argument("ckpt")
     ap.add_argument("--nworld", type=int, default=1024)
     ap.add_argument("--video", default=None)
-    ap.add_argument("--shake-level", type=float, default=1.0)
+    ap.add_argument("--level", type=float, default=1.0)
     args = ap.parse_args()
 
     device, n = "cuda:0", args.nworld
-    ckpt, env, policy = load_env_and_policy(args.ckpt, n, args.shake_level, device)
+    ckpt, env, policy = load_env_and_policy(args.ckpt, n, args.level, device)
     reaf = env.unwrapped
     layer = reaf.device_layer
     sim = layer.sim
@@ -110,9 +110,8 @@ def main() -> None:
     kind = np.array([KINDS.index(lib.kinds[i]) for i in shape_dev.asset_index.cpu().numpy()])
     mass = lib.masses[shape_dev.asset_index.cpu().numpy()] * 1000
     size = lib.half_extents[shape_dev.asset_index.cpu().numpy()].max(1) * 2000
-    amp, freq = ho.amp.cpu().numpy(), ho.freq.cpu().numpy()
-    acc_g = (amp[:, :3] * (2 * np.pi * freq[:, :3]) ** 2).max(1) / 9.81  # 平移最大加速度（g）
-    tilt = np.rad2deg(amp[:, 3:].max(1))
+    severity = ho.severity[:, 0].cpu().numpy()
+    tilt = np.rad2deg(ho.max_angle.cpu().numpy())
 
     steps = int(grasp_env.EPISODE_SECS / grasp_env.CONTROL_DT)
     alive = torch.ones(n, dtype=torch.bool, device=device)
@@ -151,11 +150,11 @@ def main() -> None:
           f"{(others_rel / m).mean():.2f} 根")
 
     _table("按物体种类", KINDS, [kind == i for i in range(len(KINDS))], dropped, drop_phase)
-    edges = [0, 0.5, 1, 2, 4, 99]
-    _table("按甩动平移加速度（g）", [f"{lo}–{hi}" for lo, hi in pairwise(edges)],
-           [(acc_g >= lo) & (acc_g < hi) for lo, hi in pairwise(edges)], dropped, drop_phase)
+    edges = [0, 0.2, 0.4, 0.6, 0.8, 1.01]
+    _table("按搬运强度", [f"{lo}–{hi}" for lo, hi in pairwise(edges)],
+           [(severity >= lo) & (severity < hi) for lo, hi in pairwise(edges)], dropped, drop_phase)
     te = [0, 15, 30, 60, 90, 135, 181]
-    _table("按甩动最大转角（°）", [f"{lo}–{hi}" for lo, hi in pairwise(te)],
+    _table("按搬运时最大转角（°）", [f"{lo}–{hi}" for lo, hi in pairwise(te)],
            [(tilt >= lo) & (tilt < hi) for lo, hi in pairwise(te)], dropped, drop_phase)
     se = [0, 60, 80, 100, 130, 200]
     _table("按最大边长（mm）", [f"{lo}–{hi}" for lo, hi in pairwise(se)],

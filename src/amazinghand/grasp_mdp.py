@@ -5,12 +5,12 @@ features 里用到的键：
   object/joint_vel：物体自由关节的 qvel（世界系线速度、物体系角速度）；
   object_world/xpos、object_world/xquat：物体在世界系里的位置和姿态；
   base/xpos、base/xquat、base/joint_vel：手（hand_mount）的世界系位姿和 qvel；
-  handover/phase：0 = 人还拿着，1 = 已松手，2 = 正在甩；handover/hold_pos：递过来时物体在手心系里的位置；
+  handover/phase：0 = 人还拿着，1 = 已松手，2 = 正在搬运；handover/hold_pos：递过来时物体在手心系里的位置；
   object_shape/half_extents、object_shape/mass：当前物体的包围盒半边长和质量；
   contacts/found、contacts/force：手指各段和手掌与物体的接触，以及每段对物体的合力（世界系，
     顺序见 grasp_env.CONTACT_GEOMS）；
   contact_time：每段持续接触了多少秒（一离开就清零）；
-  handover/level、handover/severity：甩动课程等级，以及本回合的甩动强度（0–1）。
+  handover/level、handover/severity：搬运课程等级，以及本回合的搬运强度（0–1）。
 """
 
 import torch
@@ -151,11 +151,11 @@ def reward_opposition(features, settle_time: float):
     return opposition(features) * torch.minimum(thumb, others)
 
 
-def reward_hold(features, shake_bonus: float):
-    """松手后每一步没掉就给 1 分；甩动阶段给 1 + shake_bonus × 本回合甩动强度，甩得越猛分越高。"""
+def reward_hold(features, carry_bonus: float):
+    """松手后每一步没掉就给 1 分；搬运阶段给 1 + carry_bonus × 本回合搬运强度，搬得越猛分越高。"""
     phase = features["handover/phase"].reshape(-1)
-    shake = 1.0 + shake_bonus * features["handover/severity"].reshape(-1)
-    return torch.where(phase >= 2, shake, (phase >= 1).float())
+    carry = 1.0 + carry_bonus * features["handover/severity"].reshape(-1)
+    return torch.where(phase >= 2, carry, (phase >= 1).float())
 
 
 def reward_slip(features):
@@ -198,9 +198,9 @@ def metric_opposition(features):
     return opposition(features)
 
 
-def metric_shake_level(features):
+def metric_carry_level(features):
     return features["handover/level"].reshape(-1)
 
 
-def metric_shake_severity(features):
+def metric_carry_severity(features):
     return features["handover/severity"].reshape(-1)
