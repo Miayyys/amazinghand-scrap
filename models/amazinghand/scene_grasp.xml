@@ -1,0 +1,48 @@
+<mujoco model="amazinghand_grasp">
+  <!-- 递物抓取场景：和真机一样底座立在桌面上，手指朝上（世界 +z），手心朝世界 +x。
+       - hand_mount 是自由体，用 weld 焊在 mocap 体 shaker 上。甩动时移动 shaker，手跟着动，
+         手指和物体能正确感受到底座的加速度（直接把手挂在 mocap 体下面的话，接触速度是错的）。
+       - 物体用 weld 焊在 mocap 体 holder 上，相当于人手拿着递过来；松手就是关掉这个 weld。
+       - 物体的形状由环境里的 MultiAssetDevice 按世界替换，这里的方块只是占位。
+       - 碰撞分组：手 contype/conaffinity=1，桌面=2，物体=3。手和桌面不碰（甩动时底座离开桌面，
+         省掉底座和桌面的接触），物体和两者都碰。 -->
+  <option timestep="0.002" cone="elliptic" impratio="10"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <global azimuth="180" elevation="-10"/>
+  </visual>
+
+  <asset>
+    <model name="hand" file="robot.xml"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4"
+      rgb2="0.1 0.2 0.3" markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.5 0 1.5" dir="-0.3 0 -1" directional="true"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane" contype="2" conaffinity="2"/>
+
+    <!-- 底座底面在手的坐标系里 z = -99 mm，抬高 99 mm 让底座正好立在桌面上 -->
+    <body name="shaker" mocap="true" pos="0 0 0.099"/>
+    <body name="hand_mount" pos="0 0 0.099">
+      <freejoint name="hand_mount"/>
+      <!-- 手心前方的参考点（手的坐标系），物体位置都相对它来算 -->
+      <site name="palm" pos="0.005 0 0.09" size="0.004" rgba="1 0 0 0.5" group="4"/>
+      <attach model="hand" body="r_wrist_interface" prefix=""/>
+    </body>
+
+    <body name="holder" mocap="true" pos="0.08 0 0.19"/>
+    <body name="object" pos="0.08 0 0.19">
+      <freejoint name="object"/>
+      <geom name="object" type="box" size="0.02 0.02 0.02" mass="0.05" contype="3" conaffinity="3"
+        rgba="0.9 0.6 0.2 1"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <weld name="mount_weld" body1="hand_mount" body2="shaker" relpose="0 0 0 1 0 0 0" solref="0.004 1"/>
+    <weld name="holder_weld" body1="object" body2="holder" relpose="0 0 0 1 0 0 0" solref="0.02 1"/>
+  </equality>
+</mujoco>
