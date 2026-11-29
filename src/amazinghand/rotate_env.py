@@ -145,9 +145,9 @@ def rotate_env(n_states: int = 64) -> config.Environment:
 
     drop_params = dict(nominal_pos=nominal, max_offset=0.04, drop_height=0.03, max_tilt=np.deg2rad(60.0))
     rewards = {
-        "rotate": config.Reward(mdp.reward_rotate, max_angvel=1.0, weight=1.0),
+        "rotate": config.Reward(mdp.reward_rotate, max_angvel=1.0, weight=2.0),
         "object_linvel": config.Reward(mdp.reward_object_linvel, weight=2.0),
-        "object_offset": config.Reward(mdp.reward_object_offset, nominal_pos=nominal, weight=5.0),
+        "object_offset": config.Reward(mdp.reward_object_offset, nominal_pos=nominal, weight=2.5),
         "tilt": config.Reward(mdp.reward_tilt, free_tilt=np.deg2rad(35.0), weight=1.0),
         "action_rate": config.Reward(mdp.reward_action_rate, weight=0.002),
         "torque": config.Reward(mdp.reward_torque, torque_limit=TORQUE_LIMIT, weight=0.02),
@@ -274,7 +274,7 @@ class RotateRunnerCfg(rsl_config.RslRlOnPolicyRunnerCfg):
     nworld: int = 4096
     max_iterations: int = 1500
     num_steps_per_env: int = 24
-    save_interval: int = 100
+    save_interval: int = 50
 
     def __post_init__(self):
         for net in (self.actor, self.critic):

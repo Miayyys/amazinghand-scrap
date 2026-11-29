@@ -4,7 +4,7 @@
 其余参数和 `playground train rsl_rl` 相同。默认日志目录是 runs/<时间>。
 用 TensorBoard 看曲线：uv run tensorboard --logdir runs
 
-中断后恢复：每 save_interval（默认 100）次迭代存一个 model_<迭代数>.pt。
+中断后恢复：每 save_interval（默认 50）次迭代存一个 model_<迭代数>.pt。
   uv run python scripts/train.py --resume_path runs/xxx --logdir runs/xxx_resume \
       --overrides '{"max_iterations": <剩余次数>}'
 --resume_path 可以是检查点文件，也可以是目录（自动取最新的）。会恢复策略、优化器和迭代计数，
