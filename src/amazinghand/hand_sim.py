@@ -145,6 +145,12 @@ def reward_torque(features, torque_limit: float = TORQUE_LIMIT):
 
 
 @dataclasses.dataclass
+class ClampedGaussianCfg(rsl_config.RslRlDistributionCfg):
+    """高斯动作分布，标准差限制在 std_range 内（rsl-rl 的 GaussianDistribution 支持这个参数）。"""
+    std_range: tuple[float, float] = (0.05, 1.0)
+
+
+@dataclasses.dataclass
 class HandRunnerCfg(rsl_config.RslRlOnPolicyRunnerCfg):
     """两个任务共用的 PPO 设置。"""
     obs_groups: dict[str, list[str]] = dataclasses.field(
@@ -159,12 +165,14 @@ class HandRunnerCfg(rsl_config.RslRlOnPolicyRunnerCfg):
             net.hidden_dims = (512, 256, 128)
             net.obs_normalization = True
             net.activation = "elu"
-        self.actor.distribution_cfg = rsl_config.RslRlDistributionCfg(init_std=1.0)
+        # 探索噪声从 0.6 开始，最大 1.0。不限制的话，熵奖励会把噪声越推越大（抓取第一次训练从 1.0 涨到 2.2），
+        # 动作大多超出 ±1 被截断，变成开关式控制。
+        self.actor.distribution_cfg = ClampedGaussianCfg(init_std=0.6, std_range=(0.05, 1.0))
         a = self.algorithm
         a.value_loss_coef = 1.0
         a.use_clipped_value_loss = True
         a.clip_param = 0.2
-        a.entropy_coef = 0.005
+        a.entropy_coef = 0.001
         a.num_learning_epochs = 5
         a.num_mini_batches = 4
         a.learning_rate = 1e-3
