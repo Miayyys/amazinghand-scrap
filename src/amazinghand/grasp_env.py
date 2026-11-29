@@ -5,12 +5,13 @@
   1. 人拿着物体递到手心前（holder 的 weld 把物体定住），1.0–2.0 秒后松手。一半回合按人递东西的
      习惯摆朝向（最薄的方向朝手心），另一半完全随机；物体真实表面离手心 3–15 mm；
   2. 松手后手要自己握住，再过 0.8–1.2 秒；
-  3. 把手抬起 6 cm 并随机甩动（平移和转动的正弦叠加），一直到 6 秒结束。甩动强度按课程逐步加大：
-     撑满整个回合的比例高就加，低就减。
+  3. 把手抬起 6 cm 并随机甩动（平移和绕手心转动的正弦叠加），一直到 6 秒结束。甩动强度按课程逐步
+     加大（撑满整个回合的比例高就加，低就减），最强时三个轴各转 ±180°，手可以整个翻过来。
+     频率随幅度降低，角加速度和线加速度都有上限，像人手甩，不会无限快。
 - 物体：grasp_objects.py 的物体库，每个并行世界一个（基本形状和组合形状，8–280 g）。
 - 控制和舵机模型与转动任务相同（hand_sim.py），指令延迟按真机实测放宽到 20–70 ms。
 - 观测：policy 组是 teacher 用的，含本体感知和物体的特权信息；critic 组再加上阶段和底座速度。
-- 奖励：接触（按每段持续贴住的时间）、拇指和其余部位两边夹住、松手后不掉（甩动阶段加倍）、相对滑动、
+- 奖励：接触（按每段持续贴住的时间）、拇指和其余部位两边夹住、松手后不掉（甩得越猛分越高）、相对滑动、
   掉落、动作平滑、动作超出 ±1、接近堵转的力矩。
 """
 
@@ -176,7 +177,8 @@ def _rotvec_to_quat(v: torch.Tensor) -> torch.Tensor:
 class HandoverDevice(sim_device.Device):
     """递物和甩动。每个物理子步按各世界的时间：
     - t < t_release 时启用 holder 的 weld（人还拿着物体）；
-    - t ≥ t_shake 时把 shaker 抬高 lift，再叠加平移和转动的正弦运动，手通过 weld 跟着动。
+    - t ≥ t_shake 时把 shaker 抬高 lift，再叠加平移和绕手心参考点转动的正弦运动，手通过 weld 跟着动。
+      绕手心转，翻过来时物体不会撞到桌面。
     参数由 GraspResetter 在每个回合开始时写入。
     """
 
@@ -199,6 +201,7 @@ class HandoverDevice(sim_device.Device):
         dtype = data.mocap_pos.dtype
         self._home_pos = torch.as_tensor(mj.body("shaker").pos, dtype=dtype, device=dev)
         self._home_quat = torch.as_tensor(mj.body("shaker").quat, dtype=dtype, device=dev)
+        self._pivot = self._home_pos + torch.as_tensor(mj.site("palm").pos, dtype=dtype, device=dev)
         self.t_release = torch.full((n,), 1e9, device=dev)
         self.t_shake = torch.full((n,), 1e9, device=dev)
         self.amp = torch.zeros((n, 6), device=dev)
@@ -206,6 +209,7 @@ class HandoverDevice(sim_device.Device):
         self.phase0 = torch.zeros((n, 6), device=dev)
         self.hold_pos = torch.zeros((n, 3), device=dev)
         self.level = torch.zeros((n, 1), device=dev)  # 甩动课程等级，只用来记录
+        self.severity = torch.zeros((n, 1), device=dev)  # 本回合甩动强度 0–1，甩得越猛"握住"的分越高
         self.last_t = torch.zeros((n,), device=dev)  # 最近一个子步的时间；重置时据此判断上个回合有没有撑满
         self._phase = torch.zeros((n, 1), device=dev)
 
@@ -232,10 +236,12 @@ class HandoverDevice(sim_device.Device):
         lift = self._lift * s * s * (3 - 2 * s)
         ramp = ((tau - 0.3) / 0.3).clamp(0.0, 1.0)[:, None]
         osc = ramp * self.amp * torch.sin(2 * torch.pi * self.freq * tau[:, None] + self.phase0)
-        pos = self._home_pos + osc[:, :3]
+        rot = _rotvec_to_quat(osc[:, 3:])
+        # 绕手心参考点转：shaker = pivot + R (home - pivot)，再加平移和抬高
+        pos = self._pivot + hand_sim.quat_rotate(rot, (self._home_pos - self._pivot).expand_as(osc[:, :3])) + osc[:, :3]
         pos[:, 2] += lift
         data.mocap_pos[:, self._shaker] = pos.to(data.mocap_pos.dtype)
-        quat = _quat_mul(_rotvec_to_quat(osc[:, 3:]), self._home_quat.expand(t.shape[0], 4))
+        quat = _quat_mul(rot, self._home_quat.expand(t.shape[0], 4))
         data.mocap_quat[:, self._shaker] = quat.to(data.mocap_quat.dtype)
         self._phase = ((t >= self.t_release).float() + (tau >= 0).float())[:, None]
 
@@ -248,11 +254,12 @@ class HandoverDevice(sim_device.Device):
     def substep_measurements_spec(self):
         return {f"{self._name}/phase": specs.Array(shape=(1,), dtype=np.float32),
                 f"{self._name}/hold_pos": specs.Array(shape=(3,), dtype=np.float32),
-                f"{self._name}/level": specs.Array(shape=(1,), dtype=np.float32)}
+                f"{self._name}/level": specs.Array(shape=(1,), dtype=np.float32),
+                f"{self._name}/severity": specs.Array(shape=(1,), dtype=np.float32)}
 
     def get_measurements(self, simulator):
         return {f"{self._name}/phase": self._phase, f"{self._name}/hold_pos": self.hold_pos,
-                f"{self._name}/level": self.level}
+                f"{self._name}/level": self.level, f"{self._name}/severity": self.severity}
 
 
 class ContactTimer(FeatureProducer):
@@ -353,9 +360,13 @@ class GraspResetter(environment.EnvironmentReset):
         max_perturb: float = np.deg2rad(20.0),
         t_release: tuple[float, float] = (1.0, 2.0),
         hold_time: tuple[float, float] = (0.8, 1.2),
-        max_shift: float = 0.03,
-        max_tilt: float = np.deg2rad(25.0),
+        max_shift: float = 0.04,
+        max_tilt: float = np.pi,
         freq: tuple[float, float] = (1.5, 4.0),
+        max_lin_acc: float = 20.0,
+        max_ang_acc: float = 300.0,
+        max_lin_vel: float = 1.0,
+        max_ang_vel: float = 12.0,
         init_level: float = 0.1,
         promote: float = 0.5,
         demote: float = 0.25,
@@ -365,7 +376,8 @@ class GraspResetter(environment.EnvironmentReset):
     ):
         self._p = dict(gap=gap, lateral=lateral, height=height, p_handover_pose=p_handover_pose,
                        max_perturb=max_perturb, t_release=t_release, hold_time=hold_time,
-                       max_shift=max_shift, max_tilt=max_tilt, freq=freq)
+                       max_shift=max_shift, max_tilt=max_tilt, freq=freq, max_lin_acc=max_lin_acc,
+                       max_ang_acc=max_ang_acc, max_lin_vel=max_lin_vel, max_ang_vel=max_ang_vel)
         self.level, self.adaptive = init_level, True
         self._cur = dict(promote=promote, demote=demote, step=step, update_every=update_every,
                          episode_secs=episode_secs)
@@ -442,18 +454,25 @@ class GraspResetter(environment.EnvironmentReset):
         self._update_curriculum(handover, env_mask)
 
         # 甩动：每回合一个强度 severity∈[0, level]，各轴幅度再乘 0.3–1 的随机数。
+        # 幅度 A、频率 f 的正弦，峰值速度 A·2πf、峰值加速度 A(2πf)²；超过上限就把频率降下来（幅度大的转得慢）。
         t_rel = u(*p["t_release"])
         severity = u(0.0, self.level, 1)
         amp = severity * u(0.3, 1.0, 6) * torch.tensor([p["max_shift"]] * 3 + [p["max_tilt"]] * 3, device=dev)
+        acc_cap = torch.tensor([p["max_lin_acc"]] * 3 + [p["max_ang_acc"]] * 3, device=dev)
+        vel_cap = torch.tensor([p["max_lin_vel"]] * 3 + [p["max_ang_vel"]] * 3, device=dev)
+        a_safe = amp.clamp(min=1e-6)
+        f_cap = torch.minimum(torch.sqrt(acc_cap / a_safe), vel_cap / a_safe) / (2 * np.pi)
+        freq = torch.minimum(u(*p["freq"], 6), f_cap)
         handover.set_episode(
             env_mask,
             t_release=t_rel,
             t_shake=t_rel + u(*p["hold_time"]),
             amp=amp,
-            freq=u(*p["freq"], 6),
+            freq=freq,
             phase0=u(0.0, 2 * np.pi, 6),
             hold_pos=pos - self._palm,  # 重置时手的姿态和世界系一致
             level=torch.full((n, 1), self.level, device=dev),
+            severity=severity,
         )
 
 
@@ -473,6 +492,10 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "contacts": config.Obs(mdp.obs_contacts).configure(output_shape=(len(CONTACT_GEOMS),)),
         "contact_time": config.Obs(mdp.obs_contact_time, settle_time=SETTLE_TIME).configure(
             output_shape=(len(CONTACT_GEOMS),)),
+        # 手本身的运动（手的坐标系）：重力方向、转速、线速度。甩动时靠它判断往哪边用力。
+        "gravity": config.Obs(mdp.obs_gravity).configure(output_shape=(3,)),
+        "base_angvel": config.Obs(mdp.obs_base_angvel).configure(output_shape=(3,)),
+        "base_linvel": config.Obs(mdp.obs_base_linvel).configure(output_shape=(3,)),
     }
     critic_only = {
         "phase": config.Obs(mdp.obs_phase).configure(output_shape=(3,)),
@@ -484,7 +507,7 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
     rewards = {
         "contact": config.Reward(mdp.reward_contact, settle_time=SETTLE_TIME, weight=0.5),
         "opposition": config.Reward(mdp.reward_opposition, settle_time=SETTLE_TIME, weight=0.5),
-        "hold": config.Reward(mdp.reward_hold, shake_scale=2.0, weight=1.0),
+        "hold": config.Reward(mdp.reward_hold, shake_bonus=2.0, weight=1.0),
         "slip": config.Reward(mdp.reward_slip, weight=0.5),
         "dropped": config.Reward(mdp.reward_dropped, max_offset=max_offset, weight=50.0),
         "action_rate": config.Reward(hand_sim.reward_action_rate, weight=0.01),
@@ -499,6 +522,7 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "segments_in_contact": config.Metric(mdp.metric_segments_in_contact, reduce="mean"),
         "opposition": config.Metric(mdp.metric_opposition, reduce="mean"),
         "shake_level": config.Metric(mdp.metric_shake_level, reduce="mean"),
+        "shake_severity": config.Metric(mdp.metric_shake_severity, reduce="mean"),
     }
 
     task_layer = config.TaskLayer(

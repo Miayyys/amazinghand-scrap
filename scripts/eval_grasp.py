@@ -150,7 +150,7 @@ def main() -> None:
     edges = [0, 0.5, 1, 2, 4, 99]
     _table("按甩动平移加速度（g）", [f"{lo}–{hi}" for lo, hi in pairwise(edges)],
            [(acc_g >= lo) & (acc_g < hi) for lo, hi in pairwise(edges)], dropped, drop_phase)
-    te = [0, 5, 10, 15, 20, 26]
+    te = [0, 15, 30, 60, 90, 135, 181]
     _table("按甩动最大转角（°）", [f"{lo}–{hi}" for lo, hi in pairwise(te)],
            [(tilt >= lo) & (tilt < hi) for lo, hi in pairwise(te)], dropped, drop_phase)
     se = [0, 60, 80, 100, 130, 200]

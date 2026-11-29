@@ -10,7 +10,7 @@ features 里用到的键：
   contacts/found、contacts/force：手指各段和手掌与物体的接触，以及每段对物体的合力（世界系，
     顺序见 grasp_env.CONTACT_GEOMS）；
   contact_time：每段持续接触了多少秒（一离开就清零）；
-  handover/level：当前甩动强度的课程等级。
+  handover/level、handover/severity：甩动课程等级，以及本回合的甩动强度（0–1）。
 """
 
 import torch
@@ -104,6 +104,22 @@ def obs_contact_force(features, scale: float = 1.0):
     return quat_rotate_inv(bq, f).reshape(f.shape[0], -1) / scale
 
 
+def obs_gravity(features):
+    """重力方向（单位向量）在手的坐标系里。"""
+    bq = features["base/xquat"]
+    g = torch.tensor([0.0, 0.0, -1.0], device=bq.device).expand(bq.shape[0], 3)
+    return quat_rotate_inv(bq, g)
+
+
+def obs_base_angvel(features):
+    """手的角速度（自由关节 qvel 的角速度部分本来就在手的坐标系里）。"""
+    return features["base/joint_vel"][:, 3:]
+
+
+def obs_base_linvel(features):
+    return quat_rotate_inv(features["base/xquat"], features["base/joint_vel"][:, :3])
+
+
 def obs_phase(features):
     p = features["handover/phase"].long().reshape(-1)
     return torch.nn.functional.one_hot(p, 3).float()
@@ -135,10 +151,11 @@ def reward_opposition(features, settle_time: float):
     return opposition(features) * torch.minimum(thumb, others)
 
 
-def reward_hold(features, shake_scale: float):
-    """松手后每一步没掉就给分，甩动阶段乘 shake_scale。"""
+def reward_hold(features, shake_bonus: float):
+    """松手后每一步没掉就给 1 分；甩动阶段给 1 + shake_bonus × 本回合甩动强度，甩得越猛分越高。"""
     phase = features["handover/phase"].reshape(-1)
-    return torch.where(phase >= 2, shake_scale, (phase >= 1).float())
+    shake = 1.0 + shake_bonus * features["handover/severity"].reshape(-1)
+    return torch.where(phase >= 2, shake, (phase >= 1).float())
 
 
 def reward_slip(features):
@@ -183,3 +200,7 @@ def metric_opposition(features):
 
 def metric_shake_level(features):
     return features["handover/level"].reshape(-1)
+
+
+def metric_shake_severity(features):
+    return features["handover/severity"].reshape(-1)
