@@ -2,9 +2,10 @@
 
 - 场景：models/amazinghand/scene_grasp.xml。手竖着立在桌上，手心朝 +x。
 - 每个回合分三段：
-  1. 人拿着物体递到手心前（holder 的 weld 把物体定住），1.0–2.0 秒后松手。一半回合按人递东西的
+  1. 人拿着物体递到手心前（holder 的 weld 把物体定住），1.0–2.0 秒后用 0.2–0.4 秒逐渐松手
+     （weld 越来越软，最后关掉），像人感觉到对方握住了才慢慢放开。一半回合按人递东西的
      习惯摆朝向（最薄的方向朝手心），另一半完全随机；物体真实表面离手心 3–15 mm；
-  2. 松手后手要自己握住，再过 0.5–1.0 秒；
+  2. 完全松手后手要自己握住，再过 0.5–1.0 秒；
   3. 模拟拿着东西搬运：手依次经过 3 个搬运位姿（抬高 5–25 cm、前后左右移动、转一定角度），最后
      降到桌面附近（放下，但不松手），一直到 8 秒结束。每段都是起止平稳的 minimum-jerk 轨迹，段间
      随机停顿。每回合的搬运强度决定最大转角（15° → 180°）、最快速度和加速度；强度在 [0, level]
@@ -47,6 +48,7 @@ ENV_ID = "AmazingHandGrasp"
 SCENE = Path(__file__).resolve().parents[2] / "models" / "amazinghand" / "scene_grasp.xml"
 EPISODE_SECS = 8.0
 N_WAYPOINTS = 4  # 3 个搬运位姿 + 1 个放下位姿
+RELEASE_TC = (0.02, 1.0)  # 松手过程中 holder weld 的时间常数：从场景里的 0.02 s 到几乎没劲的 1 s
 SETTLE_TIME = 0.3  # 接触持续这么久才算贴住
 
 # 张开的手型：四指伸直（flex -30°），拇指向前伸（-30°），不侧摆。
@@ -198,7 +200,8 @@ def _min_jerk(u: torch.Tensor) -> torch.Tensor:
 
 class HandoverDevice(sim_device.Device):
     """递物和搬运。每个物理子步按各世界的时间：
-    - t < t_release 时启用 holder 的 weld（人还拿着物体）；
+    - t < t_release 时启用 holder 的 weld（人还拿着物体）；之后 release_dur 秒内 weld 的时间常数
+      从 RELEASE_TC[0] 按指数涨到 RELEASE_TC[1]（越来越软，相当于人慢慢松手），然后关掉；
     - t ≥ t_carry 后手（carrier，手通过 weld 跟着动）沿航点轨迹走：第 k 段从 seg_start[k] 开始，
       用时 seg_dur[k]，手心参考点从 wp_pos[k] 走到 wp_pos[k+1]，姿态从 wp_quat[k] 转到 wp_quat[k+1]。
       位姿都以手心参考点为准，转动也绕手心。
@@ -224,6 +227,7 @@ class HandoverDevice(sim_device.Device):
         self._carrier = int(mj.body_mocapid[mj.body("carrier").id])
         self._holder = int(mj.body_mocapid[mj.body("holder").id])
         self._eq = mj.equality("holder_weld").id
+        self._model = simulator.model
         dev, n, k = data.qpos.device, data.qpos.shape[0], self._k
         self.home_pos = torch.as_tensor(mj.body("carrier").pos, dtype=torch.float32, device=dev)
         self.home_quat = torch.as_tensor(mj.body("carrier").quat, dtype=torch.float32, device=dev)
@@ -232,6 +236,7 @@ class HandoverDevice(sim_device.Device):
             self.home_quat, torch.as_tensor(mj.site("palm").pos, dtype=torch.float32, device=dev))
         self.home_palm = self.home_pos + hand_sim.quat_rotate(self.home_quat, self.palm_offset)
         self.t_release = torch.full((n,), 1e9, device=dev)
+        self.release_dur = torch.full((n,), 0.3, device=dev)
         self.t_carry = torch.full((n,), 1e9, device=dev)
         self.wp_pos = self.home_palm.expand(n, k + 1, 3).clone()
         self.wp_quat = self.home_quat.expand(n, k + 1, 4).clone()
@@ -267,7 +272,10 @@ class HandoverDevice(sim_device.Device):
         self.t_offset = self.t_offset + torch.where(jump > 0.01, jump, 0.0)  # 往前跳：回合时间被随机拨过
         self.last_t.copy_(sim_t)  # 要拷贝：data.time 是 float32 时 .to() 返回的就是它本身，重置时会被清零
         t = sim_t - self.t_offset
-        data.eq_active[:, self._eq] = t < self.t_release
+        u_rel = ((t - self.t_release) / self.release_dur).clamp(0.0, 1.0)
+        tc = RELEASE_TC[0] * (RELEASE_TC[1] / RELEASE_TC[0]) ** u_rel
+        self._model.eq_solref[:, self._eq, 0] = tc.to(self._model.eq_solref.dtype)
+        data.eq_active[:, self._eq] = t < self.t_release + self.release_dur
         tau = t - self.t_carry
         seg = ((tau[:, None] >= self.seg_start).sum(1) - 1).clamp(0, self._k - 1)
         u = ((tau - self.seg_start[self._ar, seg]) / self.seg_dur[self._ar, seg]).clamp(0.0, 1.0)
@@ -396,6 +404,7 @@ class GraspResetter(environment.EnvironmentReset):
         p_handover_pose: float = 0.5,
         max_perturb: float = np.deg2rad(20.0),
         t_release: tuple[float, float] = (1.0, 2.0),
+        release_time: tuple[float, float] = (0.2, 0.4),
         hold_time: tuple[float, float] = (0.5, 1.0),
         carry_box: tuple[tuple[float, float], ...] = ((-0.15, 0.15), (-0.2, 0.2), (0.05, 0.25)),
         place_box: tuple[tuple[float, float], ...] = ((-0.15, 0.15), (-0.2, 0.2), (0.0, 0.03)),
@@ -414,7 +423,8 @@ class GraspResetter(environment.EnvironmentReset):
         episode_secs: float = EPISODE_SECS,
     ):
         self._p = dict(gap=gap, lateral=lateral, height=height, p_handover_pose=p_handover_pose,
-                       max_perturb=max_perturb, t_release=t_release, hold_time=hold_time,
+                       max_perturb=max_perturb, t_release=t_release, release_time=release_time,
+                       hold_time=hold_time,
                        carry_box=carry_box, place_box=place_box, angle=angle, place_tilt=place_tilt,
                        lin_vel=lin_vel, lin_acc=lin_acc, ang_vel=ang_vel, ang_acc=ang_acc, pause=pause)
         self.level, self.adaptive = init_level, True
@@ -494,6 +504,7 @@ class GraspResetter(environment.EnvironmentReset):
 
         # 搬运轨迹：强度 severity∈[0, level]。
         t_rel = u(*p["t_release"])
+        rel_dur = u(*p["release_time"])
         sev = u(0.0, self.level, 1)
 
         def scale(lo_hi):
@@ -531,7 +542,8 @@ class GraspResetter(environment.EnvironmentReset):
         handover.set_episode(
             env_mask,
             t_release=t_rel,
-            t_carry=t_rel + u(*p["hold_time"]),
+            release_dur=rel_dur,
+            t_carry=t_rel + rel_dur + u(*p["hold_time"]),
             wp_pos=wp_pos,
             wp_quat=wp_quat,
             seg_start=seg_start,
