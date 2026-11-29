@@ -15,6 +15,7 @@ from reaf.simulation.torch import MultiAsset
 
 KINDS = ("box", "cylinder", "sphere", "capsule", "ellipsoid", "gamepad", "dumbbell", "lshape")
 MASS_RANGE = (0.008, 0.28)
+N_POINTS = 384
 DENSITY_RANGE = (60.0, 700.0)
 
 
@@ -24,6 +25,7 @@ class ObjectLibrary:
     kinds: tuple[str, ...]
     half_extents: np.ndarray  # (n, 3) 物体系里包围盒的半边长（包围盒以物体系原点为中心）
     masses: np.ndarray  # (n,)
+    surface_points: np.ndarray  # (n, N_POINTS, 3) 物体系里的表面采样点，摆放物体时用来算真实的最近表面
 
 
 def _add(body, kind: str, **kw):
@@ -97,10 +99,59 @@ def _half_extents(model: mujoco.MjModel) -> np.ndarray:
     return np.maximum(np.abs(lo), np.abs(hi))
 
 
+def _sphere_dirs(k: int) -> np.ndarray:
+    """斐波那契球面上 k 个均匀分布的单位向量。"""
+    i = np.arange(k) + 0.5
+    z = 1 - 2 * i / k
+    r = np.sqrt(1 - z**2)
+    phi = np.pi * (1 + 5**0.5) * i
+    return np.stack([r * np.cos(phi), r * np.sin(phi), z], -1)
+
+
+def _geom_points(gtype: int, size: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
+    """几何体自身坐标系里的表面点，包含各方向的最外点（角点、轮缘），保证任意方向上的最远点误差很小。"""
+    G = mujoco.mjtGeom
+    d = _sphere_dirs(k)
+    if gtype == G.mjGEOM_SPHERE:
+        return size[0] * d
+    if gtype == G.mjGEOM_ELLIPSOID:
+        # 椭球上在方向 n 的支撑点是 S²n/|Sn|，用它而不是 S·d，这样各方向的最远点都能采到
+        sn = size * d
+        return size * sn / np.linalg.norm(sn, axis=-1, keepdims=True)
+    if gtype == G.mjGEOM_CAPSULE:
+        return size[0] * d + np.sign(d[:, 2:3]) * np.array([0, 0, size[1]])
+    if gtype == G.mjGEOM_CYLINDER:
+        r, h = size[0], size[1]
+        phi = 2 * np.pi * np.arange(k // 2) / (k // 2)
+        rims = np.concatenate([np.stack([r * np.cos(phi), r * np.sin(phi), s * h * np.ones_like(phi)], -1)
+                               for s in (-1, 1)])
+        return rims[:k]
+    if gtype == G.mjGEOM_BOX:
+        corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float)
+        face = rng.uniform(-1, 1, (k - 8, 3))
+        ax = rng.integers(0, 3, k - 8)
+        face[np.arange(k - 8), ax] = rng.choice([-1.0, 1.0], k - 8)
+        return np.concatenate([corners, face]) * size
+    raise ValueError(gtype)
+
+
+def _surface_points(model: mujoco.MjModel, rng: np.random.Generator) -> np.ndarray:
+    """物体系里所有 geom 的表面点，凑够 N_POINTS 个。"""
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    k = N_POINTS // model.ngeom
+    pts = []
+    for g in range(model.ngeom):
+        local = _geom_points(model.geom_type[g], model.geom_size[g], k, rng)
+        pts.append(data.geom_xpos[g] + local @ data.geom_xmat[g].reshape(3, 3).T)
+    pts = np.concatenate(pts)
+    return np.concatenate([pts, pts[: N_POINTS - len(pts)]])
+
+
 @functools.cache
 def object_library(n: int = 128, seed: int = 0) -> ObjectLibrary:
     rng = np.random.default_rng(seed)
-    assets, kinds, extents, masses = [], [], [], []
+    assets, kinds, extents, masses, points = [], [], [], [], []
     for i in range(n):
         kind = KINDS[i % len(KINDS)]
         rgba = [*rng.uniform(0.1, 0.95, 3), 1.0]
@@ -116,7 +167,8 @@ def object_library(n: int = 128, seed: int = 0) -> ObjectLibrary:
         kinds.append(kind)
         extents.append(_half_extents(model))
         masses.append(model.body_mass[1])
-    return ObjectLibrary(tuple(assets), tuple(kinds), np.array(extents), np.array(masses))
+        points.append(_surface_points(model, rng))
+    return ObjectLibrary(tuple(assets), tuple(kinds), np.array(extents), np.array(masses), np.array(points))
 
 
 if __name__ == "__main__":

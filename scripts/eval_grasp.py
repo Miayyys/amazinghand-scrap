@@ -1,7 +1,8 @@
 """评估抓取策略：每个世界跑一个完整回合，按物体种类、甩动强度统计掉落率，可选录视频。
 
-用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--video out.mp4]
+用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--shake-level 1.0] [--video out.mp4]
 检查点可以是文件或目录（取最新的）。视频是前 4 个世界拼在一起。
+--shake-level 固定甩动课程等级（每回合强度在 [0, level] 里均匀取），默认 1 即最强一档。
 """
 
 import argparse
@@ -74,6 +75,7 @@ def main() -> None:
     ap.add_argument("ckpt")
     ap.add_argument("--nworld", type=int, default=1024)
     ap.add_argument("--video", default=None)
+    ap.add_argument("--shake-level", type=float, default=1.0)
     args = ap.parse_args()
 
     ckpt = Path(args.ckpt)
@@ -96,6 +98,8 @@ def main() -> None:
     shape_dev, ho = layer.get_device("object_shape"), layer.get_device("handover")
     contacts_dev = layer.get_device("contacts")
 
+    resetter = next(r for r in reaf._environment_reset._resetters if isinstance(r, grasp_env.GraspResetter))
+    resetter.level, resetter.adaptive = args.shake_level, False
     obs, _ = env.reset()
     # 记下第一个回合的参数（之后结束的世界会自动重置，参数会变）
     lib = object_library()

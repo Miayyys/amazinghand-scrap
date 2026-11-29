@@ -2,17 +2,21 @@
 
 - 场景：models/amazinghand/scene_grasp.xml。手竖着立在桌上，手心朝 +x。
 - 每个回合分三段：
-  1. 人拿着物体递到手心前（holder 的 weld 把物体定住），1.0–2.0 秒后松手；
+  1. 人拿着物体递到手心前（holder 的 weld 把物体定住），1.0–2.0 秒后松手。一半回合按人递东西的
+     习惯摆朝向（最薄的方向朝手心），另一半完全随机；物体真实表面离手心 3–15 mm；
   2. 松手后手要自己握住，再过 0.8–1.2 秒；
-  3. 把手抬起 6 cm 并随机甩动（平移和转动的正弦叠加，幅度每回合随机），一直到 6 秒结束。
+  3. 把手抬起 6 cm 并随机甩动（平移和转动的正弦叠加），一直到 6 秒结束。甩动强度按课程逐步加大：
+     撑满整个回合的比例高就加，低就减。
 - 物体：grasp_objects.py 的物体库，每个并行世界一个（基本形状和组合形状，8–280 g）。
 - 控制和舵机模型与转动任务相同（hand_sim.py），指令延迟按真机实测放宽到 20–70 ms。
 - 观测：policy 组是 teacher 用的，含本体感知和物体的特权信息；critic 组再加上阶段和底座速度。
-- 奖励：接触（拇指 + 其余手指包住物体）、松手后不掉（甩动阶段加倍）、相对滑动、掉落、动作平滑、力矩。
+- 奖励：接触（按每段持续贴住的时间）、拇指和其余部位两边夹住、松手后不掉（甩动阶段加倍）、相对滑动、
+  掉落、动作平滑、动作超出 ±1、接近堵转的力矩。
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from pathlib import Path
 
@@ -23,6 +27,7 @@ from dm_env import specs
 from mujoco_playground._src.rl import env_registry
 from reaf.simulation import torch as sim_device
 from reaf.simulation.torch import DomainRandomizationResetter
+from reaf.simulation.torch import FeatureProducer
 from reaf.simulation.torch import action_history
 from reaf.simulation.torch import environment
 from reaf.simulation.torch import flat_scene as config
@@ -38,6 +43,7 @@ from amazinghand.hand_sim import CONTROL_DT, SIM_DT
 ENV_ID = "AmazingHandGrasp"
 SCENE = Path(__file__).resolve().parents[2] / "models" / "amazinghand" / "scene_grasp.xml"
 EPISODE_SECS = 6.0
+SETTLE_TIME = 0.3  # 接触持续这么久才算贴住
 
 # 张开的手型：四指伸直（flex -30°），拇指向前伸（-30°），不侧摆。
 HOME_FLEX = np.deg2rad([-30.0, -30.0, -30.0, -30.0])
@@ -48,12 +54,28 @@ HOME_MOTORS = to_motors(HOME_FLEX, HOME_ABD)
 CONTACT_GEOMS = tuple(f"col_finger{k}_{seg}" for k in (1, 2, 3, 4) for seg in ("proximal", "distal")) + ("col_palm",)
 
 
-@functools.cache
-def home_state() -> tuple[np.ndarray, np.ndarray, float]:
-    """在 CPU 上让张开的手稳定下来，返回完整 qpos、手心参考点的世界坐标、拇指最高点的高度。
+@dataclasses.dataclass(frozen=True)
+class HomeState:
+    """张开的手稳定后的状态。
 
-    闭链的被动关节要和舵机角一致，所以重置时整段写入 qpos，再单独改物体位姿。
+    qpos：完整 qpos（闭链的被动关节要和舵机角一致，所以重置时整段写入，再单独改物体位姿）；
+    palm：手心参考点的世界坐标；thumb_top：张开的拇指最高点的高度；
+    front_x：手掌和三根手指（不含拇指）前表面的 x 坐标，按 (y, z) 网格排列，没有手的格子是 -1；
+    网格从 (FRONT_Y0, FRONT_Z0) 开始，间距 FRONT_STEP。
     """
+    qpos: np.ndarray
+    palm: np.ndarray
+    thumb_top: float
+    front_x: np.ndarray
+
+
+FRONT_Y0, FRONT_Z0, FRONT_STEP = -0.07, 0.04, 0.002
+FRONT_NY, FRONT_NZ = 71, 141  # y ∈ [-0.07, 0.07]，z ∈ [0.04, 0.32]
+
+
+@functools.cache
+def home_state() -> HomeState:
+    """在 CPU 上让张开的手稳定下来，再从手前方往 -x 打射线，量出手的前表面。"""
     model = mujoco.MjModel.from_xml_path(str(SCENE))
     data = mujoco.MjData(model)
     data.ctrl[:] = HOME_MOTORS
@@ -61,7 +83,26 @@ def home_state() -> tuple[np.ndarray, np.ndarray, float]:
         mujoco.mj_step(model, data)
     thumb_top = max(
         data.geom(n).xpos[2] + model.geom(n).size[0] for n in CONTACT_GEOMS if n.startswith("col_finger4"))
-    return data.qpos.copy(), data.site("palm").xpos.copy(), float(thumb_top)
+
+    # 射线只打手掌和食指、中指、无名指：其余 geom 移到第 5 组（拇指由 thumb_top 另外处理）
+    hit_group = 3
+    targets = {"col_palm"} | {f"col_finger{k}_{s}" for k in (1, 2, 3) for s in ("proximal", "distal")}
+    for g in range(model.ngeom):
+        if model.geom(g).name not in targets:
+            model.geom_group[g] = 5
+    mujoco.mj_forward(model, data)
+    groups = np.zeros(6, np.uint8)
+    groups[hit_group] = 1
+    front = np.full((FRONT_NY, FRONT_NZ), -1.0)
+    geomid = np.zeros(1, np.int32)
+    start_x = 0.3
+    for i in range(FRONT_NY):
+        for j in range(FRONT_NZ):
+            pnt = np.array([start_x, FRONT_Y0 + i * FRONT_STEP, FRONT_Z0 + j * FRONT_STEP])
+            dist = mujoco.mj_ray(model, data, pnt, np.array([-1.0, 0, 0]), groups, 1, -1, geomid)
+            if dist >= 0:
+                front[i, j] = start_x - dist
+    return HomeState(data.qpos.copy(), data.site("palm").xpos.copy(), float(thumb_top), front)
 
 
 # ---------------- 设备 ----------------
@@ -75,12 +116,16 @@ class ObjectShapeDevice(sim_device.MultiAssetDevice):
         self._lib = lib
         self._extents: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
         self._masses: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
+        self._points: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
+        self._axis_sizes: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
 
     def initialize(self, simulator) -> None:
         super().initialize(simulator)
         dev = simulator.data.qpos.device
         self._extents = torch.as_tensor(self._lib.half_extents, dtype=torch.float32, device=dev)
         self._masses = torch.as_tensor(self._lib.masses, dtype=torch.float32, device=dev)[:, None]
+        self._points = torch.as_tensor(self._lib.surface_points, dtype=torch.float32, device=dev)
+        self._axis_sizes = self._points.amax(1) - self._points.amin(1)
 
     @property
     def asset_index(self) -> torch.Tensor:
@@ -89,6 +134,16 @@ class ObjectShapeDevice(sim_device.MultiAssetDevice):
     @property
     def half_extents(self) -> torch.Tensor:
         return self._extents[self.asset_index]
+
+    @property
+    def surface_points(self) -> torch.Tensor:
+        """(nworld, N_POINTS, 3) 各世界当前物体在物体系里的表面点。"""
+        return self._points[self.asset_index]
+
+    @property
+    def axis_sizes(self) -> torch.Tensor:
+        """(nworld, 3) 物体沿自身三个坐标轴的实际长度。"""
+        return self._axis_sizes[self.asset_index]
 
     def substep_measurements_spec(self):
         return {**super().substep_measurements_spec(),
@@ -150,6 +205,8 @@ class HandoverDevice(sim_device.Device):
         self.freq = torch.ones((n, 6), device=dev)
         self.phase0 = torch.zeros((n, 6), device=dev)
         self.hold_pos = torch.zeros((n, 3), device=dev)
+        self.level = torch.zeros((n, 1), device=dev)  # 甩动课程等级，只用来记录
+        self.last_t = torch.zeros((n,), device=dev)  # 最近一个子步的时间；重置时据此判断上个回合有没有撑满
         self._phase = torch.zeros((n, 1), device=dev)
 
     def reset(self, simulator, env_mask=None) -> None:
@@ -168,6 +225,7 @@ class HandoverDevice(sim_device.Device):
 
     def _apply(self, data) -> None:
         t = data.time.to(self.t_release.dtype)
+        self.last_t = t
         data.eq_active[:, self._eq] = t < self.t_release
         tau = t - self.t_shake
         s = (tau / 0.3).clamp(0.0, 1.0)
@@ -189,10 +247,47 @@ class HandoverDevice(sim_device.Device):
 
     def substep_measurements_spec(self):
         return {f"{self._name}/phase": specs.Array(shape=(1,), dtype=np.float32),
-                f"{self._name}/hold_pos": specs.Array(shape=(3,), dtype=np.float32)}
+                f"{self._name}/hold_pos": specs.Array(shape=(3,), dtype=np.float32),
+                f"{self._name}/level": specs.Array(shape=(1,), dtype=np.float32)}
 
     def get_measurements(self, simulator):
-        return {f"{self._name}/phase": self._phase, f"{self._name}/hold_pos": self.hold_pos}
+        return {f"{self._name}/phase": self._phase, f"{self._name}/hold_pos": self.hold_pos,
+                f"{self._name}/level": self.level}
+
+
+class ContactTimer(FeatureProducer):
+    """每段手指（和手掌）已经连续接触物体多少秒，一离开就清零。"""
+
+    def __init__(self, name: str = "contact_timer", *, n_segments: int, nworld: int = 1,
+                 xpu_device: str = "cuda:0"):
+        self._name = name
+        self._t = torch.zeros((nworld, n_segments), device=xpu_device)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def required_features_keys(self) -> set[str]:
+        return {"contacts/found"}
+
+    def produced_features_spec(self):
+        return {"contact_time": specs.Array(shape=self._t.shape[1:], dtype=np.float32)}
+
+    def on_step(self, required_features) -> None:
+        found = required_features["contacts/found"].reshape(self._t.shape) > 0
+        self._t = (self._t + CONTROL_DT) * found
+
+    def on_begin_stepping(self, required_features, env_mask=None) -> None:
+        self.reset(env_mask)
+
+    def reset(self, env_mask=None) -> None:
+        if env_mask is None:
+            self._t.zero_()
+        else:
+            self._t[env_mask] = 0.0
+
+    def produce_features(self, required_features):
+        return {"contact_time": self._t}
 
 
 # ---------------- 重置 ----------------
@@ -203,34 +298,108 @@ def _random_quat(n: int, device) -> torch.Tensor:
     return q * torch.sign(q[:, :1] + 1e-9)
 
 
+def _mat_to_quat(m: torch.Tensor) -> torch.Tensor:
+    """旋转矩阵转单位四元数（wxyz），按最大分量分支，数值稳定。"""
+    m00, m11, m22 = m[:, 0, 0], m[:, 1, 1], m[:, 2, 2]
+    cands = torch.stack([
+        torch.stack([1 + m00 + m11 + m22, m[:, 2, 1] - m[:, 1, 2], m[:, 0, 2] - m[:, 2, 0], m[:, 1, 0] - m[:, 0, 1]], -1),
+        torch.stack([m[:, 2, 1] - m[:, 1, 2], 1 + m00 - m11 - m22, m[:, 0, 1] + m[:, 1, 0], m[:, 0, 2] + m[:, 2, 0]], -1),
+        torch.stack([m[:, 0, 2] - m[:, 2, 0], m[:, 0, 1] + m[:, 1, 0], 1 - m00 + m11 - m22, m[:, 1, 2] + m[:, 2, 1]], -1),
+        torch.stack([m[:, 1, 0] - m[:, 0, 1], m[:, 0, 2] + m[:, 2, 0], m[:, 1, 2] + m[:, 2, 1], 1 - m00 - m11 + m22], -1),
+    ], 1)  # (n, 4, 4)：第 k 行在第 k 个分量最大时最准
+    k = torch.stack([m00 + m11 + m22, m00, m11, m22], -1).argmax(-1)
+    q = cands[torch.arange(m.shape[0], device=m.device), k]
+    q = q / torch.linalg.norm(q, dim=-1, keepdim=True)
+    return q * torch.where(q[:, :1] < 0, -1.0, 1.0)
+
+
+def _handover_quat(axis_sizes: torch.Tensor, max_perturb: float) -> torch.Tensor:
+    """人递东西的朝向：物体最薄的方向朝手心（世界 x），最长的方向随机朝横向（y）或竖直（z），
+    各轴正反随机，再加不超过 max_perturb 弧度的随机小转动。"""
+    n, dev = axis_sizes.shape[0], axis_sizes.device
+    order = axis_sizes.argsort(-1)  # 薄、中、长
+    long_to_z = torch.rand(n, device=dev) < 0.5
+    target = torch.stack([torch.zeros(n, dtype=torch.long, device=dev),
+                          torch.where(long_to_z, 1, 2), torch.where(long_to_z, 2, 1)], -1)
+    sign = torch.where(torch.rand(n, 3, device=dev) < 0.5, -1.0, 1.0)
+    rot = torch.zeros(n, 3, 3, device=dev)
+    idx = torch.arange(n, device=dev)[:, None].expand(-1, 3)
+    rot[idx, target, order] = sign  # 世界轴 target[j] = 物体轴 order[j]
+    rot[:, 0] *= torch.linalg.det(rot)[:, None]  # 保证是右手系（行列式 +1），翻转薄的方向不影响
+    v = torch.randn(n, 3, device=dev)
+    v = v / torch.linalg.norm(v, dim=-1, keepdim=True) * max_perturb * torch.rand(n, 1, device=dev)
+    return _quat_mul(_rotvec_to_quat(v), _mat_to_quat(rot))
+
+
 def _quat_to_mat(q: torch.Tensor) -> torch.Tensor:
     eye = torch.eye(3, device=q.device)
     return torch.stack([hand_sim.quat_rotate(q, eye[i].expand(q.shape[0], 3)) for i in range(3)], -1)
 
 
 class GraspResetter(environment.EnvironmentReset):
-    """手回到张开姿态；物体以随机姿态出现在手心前方，不碰到手；抽取本回合的松手时间和甩动参数。"""
+    """手回到张开姿态；物体出现在手心前方，不碰到手；抽取本回合的松手时间和甩动参数。
+
+    甩动课程：每回合的甩动强度 severity 在 [0, level] 里均匀取。每结束 update_every 个回合统计一次
+    撑满整个回合的比例，高于 promote 就把 level 加 step，低于 demote 就减 step。
+    level 设成固定值并把 adaptive 设为 False 就不再调整（评估时用）。
+    """
 
     def __init__(
         self,
         gap: tuple[float, float] = (0.003, 0.015),
         lateral: float = 0.02,
         height: tuple[float, float] = (-0.015, 0.035),
+        p_handover_pose: float = 0.5,
+        max_perturb: float = np.deg2rad(20.0),
         t_release: tuple[float, float] = (1.0, 2.0),
         hold_time: tuple[float, float] = (0.8, 1.2),
         max_shift: float = 0.03,
         max_tilt: float = np.deg2rad(25.0),
         freq: tuple[float, float] = (1.5, 4.0),
+        init_level: float = 0.1,
+        promote: float = 0.5,
+        demote: float = 0.25,
+        step: float = 0.05,
+        update_every: int = 2000,
+        episode_secs: float = EPISODE_SECS,
     ):
-        self._p = dict(gap=gap, lateral=lateral, height=height, t_release=t_release, hold_time=hold_time,
+        self._p = dict(gap=gap, lateral=lateral, height=height, p_handover_pose=p_handover_pose,
+                       max_perturb=max_perturb, t_release=t_release, hold_time=hold_time,
                        max_shift=max_shift, max_tilt=max_tilt, freq=freq)
+        self.level, self.adaptive = init_level, True
+        self._cur = dict(promote=promote, demote=demote, step=step, update_every=update_every,
+                         episode_secs=episode_secs)
+        self._ended = self._survived = None
+        self._calls = 0
 
     def on_startup(self) -> None:
-        qpos, palm, thumb_top = home_state()
+        home = home_state()
         dev = self._env.xpu_device
-        self._qpos0 = torch.as_tensor(qpos, dtype=torch.float32, device=dev)
-        self._palm = torch.as_tensor(palm, dtype=torch.float32, device=dev)
-        self._thumb_top = thumb_top
+        self._qpos0 = torch.as_tensor(home.qpos, dtype=torch.float32, device=dev)
+        self._palm = torch.as_tensor(home.palm, dtype=torch.float32, device=dev)
+        self._thumb_top = home.thumb_top
+        self._front = torch.as_tensor(home.front_x, dtype=torch.float32, device=dev)
+        self._ended = torch.zeros((), device=dev)
+        self._survived = torch.zeros((), device=dev)
+
+    def _update_curriculum(self, handover: HandoverDevice, env_mask: torch.Tensor) -> None:
+        c = self._cur
+        ended = env_mask & (handover.last_t > 0)  # 启动时的第一次重置不算
+        self._ended += ended.sum()
+        self._survived += (ended & (handover.last_t >= c["episode_secs"] - 0.01)).sum()
+        self._calls += 1
+        if not self.adaptive or self._calls % 50:  # 每 50 次重置才同步一次 GPU
+            return
+        n = self._ended.item()
+        if n < c["update_every"]:
+            return
+        rate = self._survived.item() / n
+        if rate > c["promote"]:
+            self.level = min(1.0, self.level + c["step"])
+        elif rate < c["demote"]:
+            self.level = max(0.0, self.level - c["step"])
+        self._ended.zero_()
+        self._survived.zero_()
 
     def on_reset(self, config, env_mask: torch.Tensor) -> None:
         del config
@@ -246,25 +415,35 @@ class GraspResetter(environment.EnvironmentReset):
         def u(lo, hi, *shape):
             return lo + (hi - lo) * torch.rand(n, *shape, device=dev)
 
-        # 物体姿态随机；位置让包围盒贴在手心前方 gap 处，并且高过张开的拇指。
-        quat = _random_quat(n, dev)
-        h = layer.get_device("object_shape").half_extents
-        hw = (_quat_to_mat(quat).abs() @ h[:, :, None])[:, :, 0]
-        pos = torch.stack([
-            self._palm[0] + u(*p["gap"]) + hw[:, 0],
-            self._palm[1] + u(-p["lateral"], p["lateral"]),
-            torch.maximum(self._palm[2] + u(*p["height"]), self._thumb_top + hw[:, 2] + 0.005),
-        ], -1)
+        # 朝向：一部分按人递东西的习惯，其余完全随机。
+        shape = layer.get_device("object_shape")
+        quat = torch.where((torch.rand(n, 1, device=dev) < p["p_handover_pose"]),
+                           _handover_quat(shape.axis_sizes, p["max_perturb"]), _random_quat(n, dev))
+        # 位置按表面点算：横向和高度按物体实际范围的中心摆，最低点高过张开的拇指；
+        # 再沿 x 推到每个表面点都在手的前表面（手掌是斜的）和手心参考点前方至少 gap 处。
+        pts = torch.einsum("nij,npj->npi", _quat_to_mat(quat), shape.surface_points)
+        lo, hi = pts.amin(1), pts.amax(1)
+        y = self._palm[1] + u(-p["lateral"], p["lateral"]) - (lo[:, 1] + hi[:, 1]) / 2
+        z = torch.maximum(self._palm[2] + u(*p["height"]) - (lo[:, 2] + hi[:, 2]) / 2,
+                          self._thumb_top + 0.005 - lo[:, 2])
+        iy = ((pts[..., 1] + y[:, None] - FRONT_Y0) / FRONT_STEP).round().long()
+        iz = ((pts[..., 2] + z[:, None] - FRONT_Z0) / FRONT_STEP).round().long()
+        inside = (iy >= 0) & (iy < FRONT_NY) & (iz >= 0) & (iz < FRONT_NZ)
+        front = torch.where(inside, self._front[iy.clamp(0, FRONT_NY - 1), iz.clamp(0, FRONT_NZ - 1)], -1.0)
+        front = torch.maximum(front, self._palm[0])
+        x = (front - pts[..., 0]).amax(1) + u(*p["gap"])
+        pos = torch.stack([x, y, z], -1)
         obj = layer.get_device("object_world")
         obj.set_pos(env_mask, pos)
         obj.set_quat(env_mask, quat)
         obj.set_vel(env_mask, torch.zeros(n, 6, device=dev))
         handover = layer.get_device("handover")
         handover.set_holder(env_mask, pos, quat)
+        self._update_curriculum(handover, env_mask)
 
-        # 甩动：每回合一个强度 severity∈[0,1]，各轴幅度再乘 0.3–1 的随机数。
+        # 甩动：每回合一个强度 severity∈[0, level]，各轴幅度再乘 0.3–1 的随机数。
         t_rel = u(*p["t_release"])
-        severity = u(0.0, 1.0, 1)
+        severity = u(0.0, self.level, 1)
         amp = severity * u(0.3, 1.0, 6) * torch.tensor([p["max_shift"]] * 3 + [p["max_tilt"]] * 3, device=dev)
         handover.set_episode(
             env_mask,
@@ -274,6 +453,7 @@ class GraspResetter(environment.EnvironmentReset):
             freq=u(*p["freq"], 6),
             phase0=u(0.0, 2 * np.pi, 6),
             hold_pos=pos - self._palm,  # 重置时手的姿态和世界系一致
+            level=torch.full((n, 1), self.level, device=dev),
         )
 
 
@@ -291,26 +471,34 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "object_extents": config.Obs("object_shape/half_extents").configure(output_shape=(3,)),
         "object_mass": config.Obs("object_shape/mass").configure(output_shape=(1,)),
         "contacts": config.Obs(mdp.obs_contacts).configure(output_shape=(len(CONTACT_GEOMS),)),
+        "contact_time": config.Obs(mdp.obs_contact_time, settle_time=SETTLE_TIME).configure(
+            output_shape=(len(CONTACT_GEOMS),)),
     }
     critic_only = {
         "phase": config.Obs(mdp.obs_phase).configure(output_shape=(3,)),
         "base_vel": config.Obs(mdp.obs_base_vel).configure(output_shape=(6,)),
+        "contact_force": config.Obs(mdp.obs_contact_force).configure(output_shape=(3 * len(CONTACT_GEOMS),)),
     }
 
     max_offset = 0.08
     rewards = {
-        "contact": config.Reward(mdp.reward_contact, weight=0.5),
+        "contact": config.Reward(mdp.reward_contact, settle_time=SETTLE_TIME, weight=0.5),
+        "opposition": config.Reward(mdp.reward_opposition, settle_time=SETTLE_TIME, weight=0.5),
         "hold": config.Reward(mdp.reward_hold, shake_scale=2.0, weight=1.0),
         "slip": config.Reward(mdp.reward_slip, weight=0.5),
         "dropped": config.Reward(mdp.reward_dropped, max_offset=max_offset, weight=50.0),
         "action_rate": config.Reward(hand_sim.reward_action_rate, weight=0.01),
-        "action_overshoot": config.Reward(hand_sim.reward_action_overshoot, weight=0.1),
-        "torque": config.Reward(hand_sim.reward_torque, weight=0.01),
+        "action_overshoot": config.Reward(hand_sim.reward_action_overshoot, weight=1.0),
+        # 力矩在 60% 上限以内不罚：握东西要持续用力，只罚接近堵转
+        "torque": config.Reward(hand_sim.reward_torque, free_fraction=0.6, weight=0.5),
     }
     metrics = {
         "phase_reached": config.Metric(mdp.metric_phase, reduce="max"),
         "thumb_contact": config.Metric(mdp.metric_thumb_contact, reduce="mean"),
         "finger_contacts": config.Metric(mdp.metric_finger_contacts, reduce="mean"),
+        "segments_in_contact": config.Metric(mdp.metric_segments_in_contact, reduce="mean"),
+        "opposition": config.Metric(mdp.metric_opposition, reduce="mean"),
+        "shake_level": config.Metric(mdp.metric_shake_level, reduce="mean"),
     }
 
     task_layer = config.TaskLayer(
@@ -319,6 +507,9 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
                 action_history.ActionHistory, key="actions", history_length=2, feature_shape=(8,)),
         },
         command_processors={"finger_delta": hand_sim.finger_actions(HOME_FLEX, HOME_ABD)},
+        feature_producers={
+            "contact_timer": config.Component(ContactTimer, n_segments=len(CONTACT_GEOMS)),
+        },
         rewards=rewards,
         metrics=metrics,
         terminations={"dropped": config.Term(hand_sim.terminate_if, condition=mdp.dropped, max_offset=max_offset)},
@@ -336,8 +527,9 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
             sim_device.FreeDevice, body_name="hand_mount", joint_name="hand_mount",
             measurements=["xpos", "xquat", "joint_vel"]),
         "handover": config.Component(HandoverDevice),
-        "contacts": config.Component(sim_device.ContactSensorDevice, fields=("found",)).configure_spec(
-            objtype="geom", objname=CONTACT_GEOMS, reftype="body", refname="object"),
+        # netforce：每段的所有接触合成一个力（世界系），用来判断拇指和其余部位是不是从两边夹住
+        "contacts": config.Component(sim_device.ContactSensorDevice, fields=("found", "force")).configure_spec(
+            objtype="geom", objname=CONTACT_GEOMS, reftype="body", refname="object", reduce="netforce"),
     }
 
     # 指令延迟：真机开环回放实测比仿真多 20–30 ms，放宽到 20–70 ms。

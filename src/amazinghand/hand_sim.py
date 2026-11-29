@@ -141,8 +141,11 @@ def reward_action_overshoot(features):
     return -torch.sum((features["actions"].abs() - 1.0).clamp(min=0.0) ** 2, dim=-1)
 
 
-def reward_torque(features, torque_limit: float = TORQUE_LIMIT):
-    return -torch.sum((features["hand/actuator_force"] / torque_limit) ** 2, dim=-1)
+def reward_torque(features, torque_limit: float = TORQUE_LIMIT, free_fraction: float = 0.0):
+    """舵机力矩惩罚。free_fraction 以下的力矩不罚：握东西本来就要持续用力，只罚接近堵转的部分
+    （SCS0009 长时间堵转会发热）。"""
+    load = (features["hand/actuator_force"].abs() / torque_limit - free_fraction).clamp(min=0.0)
+    return -torch.sum(load**2, dim=-1)
 
 
 def terminate_if(features, condition, **params):
