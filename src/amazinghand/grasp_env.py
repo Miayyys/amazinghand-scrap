@@ -10,7 +10,8 @@
      频率随幅度降低，角加速度和线加速度都有上限，像人手甩，不会无限快。
 - 物体：grasp_objects.py 的物体库，每个并行世界一个（基本形状和组合形状，8–280 g）。
 - 控制和舵机模型与转动任务相同（hand_sim.py），指令延迟按真机实测放宽到 20–70 ms。
-- 观测：policy 组是 teacher 用的，含本体感知和物体的特权信息；critic 组再加上阶段和底座速度。
+- 观测：policy 组是 teacher 用的，含本体感知和物体的特权信息；critic 组再加上阶段、接触力、手本身的
+  运动（重力方向、速度）。真机不装 IMU，所以手本身的运动不给策略。
 - 奖励：接触（按每段持续贴住的时间）、拇指和其余部位两边夹住、松手后不掉（甩得越猛分越高）、相对滑动、
   掉落、动作平滑、动作超出 ±1、接近堵转的力矩。
 """
@@ -492,15 +493,16 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "contacts": config.Obs(mdp.obs_contacts).configure(output_shape=(len(CONTACT_GEOMS),)),
         "contact_time": config.Obs(mdp.obs_contact_time, settle_time=SETTLE_TIME).configure(
             output_shape=(len(CONTACT_GEOMS),)),
-        # 手本身的运动（手的坐标系）：重力方向、转速、线速度。甩动时靠它判断往哪边用力。
-        "gravity": config.Obs(mdp.obs_gravity).configure(output_shape=(3,)),
-        "base_angvel": config.Obs(mdp.obs_base_angvel).configure(output_shape=(3,)),
-        "base_linvel": config.Obs(mdp.obs_base_linvel).configure(output_shape=(3,)),
     }
     critic_only = {
         "phase": config.Obs(mdp.obs_phase).configure(output_shape=(3,)),
         "base_vel": config.Obs(mdp.obs_base_vel).configure(output_shape=(6,)),
         "contact_force": config.Obs(mdp.obs_contact_force).configure(output_shape=(3 * len(CONTACT_GEOMS),)),
+        # 手本身的运动（手的坐标系）只给 critic：真机不装 IMU，策略不能依赖它，只能从物体相对手的
+        # 运动和接触里察觉甩动。
+        "gravity": config.Obs(mdp.obs_gravity).configure(output_shape=(3,)),
+        "base_angvel": config.Obs(mdp.obs_base_angvel).configure(output_shape=(3,)),
+        "base_linvel": config.Obs(mdp.obs_base_linvel).configure(output_shape=(3,)),
     }
 
     max_offset = 0.08
