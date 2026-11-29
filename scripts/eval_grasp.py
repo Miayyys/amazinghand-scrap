@@ -70,6 +70,24 @@ class Renderer:
         self.frames.append(np.concatenate(row, 1))
 
 
+def load_env_and_policy(ckpt: str, nworld: int, shake_level: float, device: str = "cuda:0"):
+    """建环境、加载策略，并把甩动课程固定在 shake_level。ckpt 可以是文件或目录（取最新的）。"""
+    path = Path(ckpt)
+    if path.is_dir():
+        path = Path(checkpoint.get_latest_checkpoint(path))
+    entry = env_registry.get(grasp_env.ENV_ID)
+    cfg = entry.runner_cfg
+    cfg.nworld = nworld
+    env = vecenv_wrapper.RslRlVecEnvWrapper(
+        entry.env_builder(nworld=nworld, device=device), clip_actions=cfg.clip_actions, cfg=cfg.vecenv_wrapper_cfg)
+    runner = runners.OnPolicyRunner(env, dataclasses.asdict(cfg), device=device)
+    runner.load(str(path), map_location=device)
+    reaf = env.unwrapped
+    resetter = next(r for r in reaf._environment_reset._resetters if isinstance(r, grasp_env.GraspResetter))
+    resetter.level, resetter.adaptive = shake_level, False
+    return path, env, runner.get_inference_policy(device=device)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
@@ -78,28 +96,14 @@ def main() -> None:
     ap.add_argument("--shake-level", type=float, default=1.0)
     args = ap.parse_args()
 
-    ckpt = Path(args.ckpt)
-    if ckpt.is_dir():
-        ckpt = Path(checkpoint.get_latest_checkpoint(ckpt))
     device, n = "cuda:0", args.nworld
-
-    entry = env_registry.get(grasp_env.ENV_ID)
-    cfg = entry.runner_cfg
-    cfg.nworld = n
-    env = vecenv_wrapper.RslRlVecEnvWrapper(
-        entry.env_builder(nworld=n, device=device), clip_actions=cfg.clip_actions, cfg=cfg.vecenv_wrapper_cfg)
-    runner = runners.OnPolicyRunner(env, dataclasses.asdict(cfg), device=device)
-    runner.load(str(ckpt), map_location=device)
-    policy = runner.get_inference_policy(device=device)
-
+    ckpt, env, policy = load_env_and_policy(args.ckpt, n, args.shake_level, device)
     reaf = env.unwrapped
     layer = reaf.device_layer
     sim = layer.sim
     shape_dev, ho = layer.get_device("object_shape"), layer.get_device("handover")
     contacts_dev = layer.get_device("contacts")
 
-    resetter = next(r for r in reaf._environment_reset._resetters if isinstance(r, grasp_env.GraspResetter))
-    resetter.level, resetter.adaptive = args.shake_level, False
     obs, _ = env.reset()
     # 记下第一个回合的参数（之后结束的世界会自动重置，参数会变）
     lib = object_library()
