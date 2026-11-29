@@ -34,7 +34,8 @@ def _add(body, kind: str, **kw):
         "sphere": mujoco.mjtGeom.mjGEOM_SPHERE, "capsule": mujoco.mjtGeom.mjGEOM_CAPSULE,
         "ellipsoid": mujoco.mjtGeom.mjGEOM_ELLIPSOID,
     }[kind]
-    g = body.add_geom(type=t, contype=3, conaffinity=3, **kw)
+    # condim 4：滑动摩擦 + 防转摩擦。两种摩擦系数都由环境的域随机化设置
+    g = body.add_geom(type=t, contype=3, conaffinity=3, condim=4, **kw)
     return g
 
 

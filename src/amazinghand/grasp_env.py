@@ -479,6 +479,21 @@ class GraspResetter(environment.EnvironmentReset):
 
 # ---------------- 环境配置 ----------------
 
+TORSION = 0.002  # 防转摩擦系数（米）：硬塑料对硬塑料几乎是点接触，给得小
+
+
+def _scene_spec() -> mujoco.MjSpec:
+    """场景加上接触设置：手的碰撞体用 condim 4（滑动摩擦 + 绕法向的防转摩擦，系数在域随机化里设）。
+
+    condim 3 只有滑动摩擦，两指捏住的物体能绕两指连线自由转出去，捏得越紧越容易被挤掉。
+    """
+    spec = mujoco.MjSpec.from_file(str(SCENE))
+    for g in spec.geoms:
+        if g.name.startswith("col_") or g.name == "object":
+            g.condim = 4
+    return spec
+
+
 def grasp_env(n_objects: int = 128) -> config.Environment:
     proprio = hand_sim.proprio_obs()
     privileged = {
@@ -566,19 +581,21 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "domain_randomization": config.Component(
             DomainRandomizationResetter,
             terms={
+                # 真机手指是打印件（硬塑料）。MuJoCo 取两个 geom 里较大的摩擦系数，所以实际是
+                # max(手, 物体)：塑料物体 0.3–0.5，玩偶这类布面更高。
                 "object_friction": config.Term(
                     model_randomization.randomize_field, field="geom_friction", pattern=r"object_shape/\d+",
-                    noise={0: noise.uniform(0.4, 1.2, op="replace")}),
+                    noise={0: noise.uniform(0.3, 0.8, op="replace"), 1: noise.uniform(TORSION, TORSION, op="replace")}),
                 "hand_friction": config.Term(
                     model_randomization.randomize_field, field="geom_friction", pattern=r"col_.*",
-                    noise={0: noise.uniform(0.5, 1.2, op="replace")}),
+                    noise={0: noise.uniform(0.3, 0.45, op="replace"), 1: noise.uniform(TORSION, TORSION, op="replace")}),
                 **hand_sim.actuator_randomization(),
             },
         ),
     }
 
     return config.Environment(
-        base_scene=mujoco.MjSpec.from_file(str(SCENE)),
+        base_scene=_scene_spec(),
         device_layer=device_layer,
         task_layer=task_layer,
         observation_adapter={
