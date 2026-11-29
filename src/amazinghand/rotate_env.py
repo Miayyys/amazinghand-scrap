@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 from pathlib import Path
 
@@ -17,7 +16,6 @@ import mujoco
 import numpy as np
 import torch
 from mujoco_playground._src.rl import env_registry
-from mujoco_playground._src.rl.rsl_rl import rsl_config
 from reaf.simulation import torch as sim_device
 from reaf.simulation.torch import DomainRandomizationResetter
 from reaf.simulation.torch import action_history
@@ -25,24 +23,20 @@ from reaf.simulation.torch import environment
 from reaf.simulation.torch import flat_scene as config
 from reaf.simulation.torch import model_randomization
 from reaf.simulation.torch import noise
-from reaf.simulation.torch import processors
 
+from amazinghand import hand_sim
 from amazinghand import rotate_mdp as mdp
-from amazinghand.finger_space import ABD_RANGE, FLEX_RANGE, MOTOR_JOINTS, to_motors
+from amazinghand.finger_space import to_motors
+from amazinghand.hand_sim import CONTROL_DT, SIM_DT
 
 ENV_ID = "AmazingHandRotate"
 SCENE = Path(__file__).resolve().parents[2] / "models" / "amazinghand" / "scene_palm_up.xml"
-
-CONTROL_DT = 0.02
-SIM_DT = 0.002
 
 # 初始手型：食指、中指、无名指弯 25°，拇指 -20°，不侧摆。药瓶会立在手心、靠着手指。
 HOME_FLEX = np.deg2rad([25.0, 25.0, 25.0, -20.0])
 HOME_ABD = np.zeros(4)
 HOME_MOTORS = to_motors(HOME_FLEX, HOME_ABD)
 
-ACTION_SCALE = 0.06  # 每步 flex/abd 最多变化 0.06 rad（3 rad/s）
-TORQUE_LIMIT = 0.0974  # 辨识出的舵机力矩上限（robot.xml 的 scs0009 类）
 
 
 # ---------------- 初始状态 ----------------
@@ -108,33 +102,11 @@ class RotateResetter(environment.EnvironmentReset):
 
 # ---------------- 动作 ----------------
 
-class FingerDeltaActions(processors.DeltaActions):
-    """在 (flex×4, abd×4) 空间里积分增量动作并限幅，再换算成 8 个舵机角。
-
-    在 flex/abd 空间限幅，才能挡住"两个舵机各自没超限、组合起来手指往后翻"的姿态。
-    """
-
-    def process_commands(self, consumed_commands):  # pyrefly: ignore[bad-override]
-        out = super().process_commands(consumed_commands)
-        fa = out[self._output_key]
-        flex, abd = fa[..., :4], fa[..., 4:]
-        motors = torch.empty_like(fa)
-        motors[..., 0::2] = flex + abd
-        motors[..., 1::2] = -flex + abd
-        return {self._output_key: motors}
-
-
 # ---------------- 环境配置 ----------------
 
 def rotate_env(n_states: int = 64) -> config.Environment:
     _, nominal = initial_states(n_states)
-    motor_pattern = r"finger\d_motor\d"
-
-    proprio = {
-        "joint_pos": config.Obs("hand_state/joint_pos").configure(
-            noise=noise.uniform(-0.01, 0.01), output_shape=(8,), history_length=3),
-        "actions": config.Obs("actions").configure(output_shape=(8,), history_length=3),
-    }
+    proprio = hand_sim.proprio_obs()
     privileged = {
         "joint_vel": config.Obs("hand_state/joint_vel").configure(output_shape=(8,)),
         "object_pos": config.Obs(mdp.obs_object_pos, nominal_pos=nominal).configure(output_shape=(3,)),
@@ -149,8 +121,8 @@ def rotate_env(n_states: int = 64) -> config.Environment:
         "object_linvel": config.Reward(mdp.reward_object_linvel, weight=2.0),
         "object_offset": config.Reward(mdp.reward_object_offset, nominal_pos=nominal, weight=2.5),
         "tilt": config.Reward(mdp.reward_tilt, free_tilt=np.deg2rad(35.0), weight=1.0),
-        "action_rate": config.Reward(mdp.reward_action_rate, weight=0.002),
-        "torque": config.Reward(mdp.reward_torque, torque_limit=TORQUE_LIMIT, weight=0.02),
+        "action_rate": config.Reward(hand_sim.reward_action_rate, weight=0.002),
+        "torque": config.Reward(hand_sim.reward_torque, weight=0.02),
         "dropped": config.Reward(mdp.reward_dropped, **drop_params, weight=20.0),
     }
     metrics = {
@@ -158,24 +130,13 @@ def rotate_env(n_states: int = 64) -> config.Environment:
         "tilt_deg": config.Metric(mdp.metric_tilt_deg, reduce="mean"),
     }
 
-    home_fa = np.concatenate([HOME_FLEX, HOME_ABD])
-    fa_min = np.concatenate([np.full(4, FLEX_RANGE[0]), np.full(4, ABD_RANGE[0])])
-    fa_max = np.concatenate([np.full(4, FLEX_RANGE[1]), np.full(4, ABD_RANGE[1])])
-
     task_layer = config.TaskLayer(
         command_feature_producers={
             "action_history": config.Component(
                 action_history.ActionHistory, key="actions", history_length=2, feature_shape=(8,)),
         },
         command_processors={
-            "finger_delta": config.Component(
-                FingerDeltaActions,
-                output_key="hand/ctrl",
-                scale=ACTION_SCALE,
-                offset=home_fa.tolist(),
-                action_clip=1.0,
-                clip=(fa_min.tolist(), fa_max.tolist()),
-            ),
+            "finger_delta": hand_sim.finger_actions(HOME_FLEX, HOME_ABD),
         },
         rewards=rewards,
         metrics=metrics,
@@ -183,18 +144,7 @@ def rotate_env(n_states: int = 64) -> config.Environment:
     )
 
     devices = {
-        "hand_state": config.Component(
-            sim_device.ArticulatedDevice,
-            joint_names=MOTOR_JOINTS,
-            home_qpos=HOME_MOTORS.tolist(),
-            measurements=["joint_pos", "joint_vel"],
-        ),
-        "hand": config.Component(
-            sim_device.ActuatorDevice,
-            targets=MOTOR_JOINTS,
-            home_ctrl=HOME_MOTORS.tolist(),
-            measurements=["actuator_force"],
-        ),
+        **hand_sim.hand_devices(HOME_MOTORS),
         "object": config.Component(
             sim_device.FreeDevice,
             body_name="object",
@@ -203,23 +153,8 @@ def rotate_env(n_states: int = 64) -> config.Environment:
         ),
     }
 
-    device_layer = config.DeviceLayer(
-        devices=devices,
-        command_processors={
-            # 指令延迟：辨识值约 20 ms，随机化到 10–40 ms。
-            "control_delay": config.Component(
-                processors.StochasticSubstepCommands, keys="hand/ctrl", delay=(0.010, 0.040)),
-        },
-        substep_measurement_processors={
-            # 舵机角读数：每回合固定偏置 ±1.7°（真机个别舵机有 1–2° 稳态误差），加少量噪声。
-            "joint_pos_noise": config.Component(
-                processors.StochasticSubstepMeasurements,
-                keys="hand_state/joint_pos",
-                bias=noise.uniform(-0.03, 0.03),
-                noise=noise.uniform(-0.005, 0.005),
-            ),
-        },
-    )
+    # 指令延迟：辨识值约 20 ms，随机化到 10–40 ms。
+    device_layer = config.DeviceLayer(devices=devices, **hand_sim.hand_device_processors(delay=(0.010, 0.040)))
 
     resetters = {
         "rotate": config.Component(RotateResetter, n_states=n_states),
@@ -238,16 +173,7 @@ def rotate_env(n_states: int = 64) -> config.Environment:
                 "object_size": config.Term(
                     model_randomization.randomize_field, field="geom_size", pattern="object",
                     noise=noise.uniform(0.95, 1.05, op="scale")),
-                "actuator_gains": config.Term(
-                    model_randomization.randomize_actuator_gains, pattern=motor_pattern,
-                    kp_noise=noise.uniform(0.8, 1.2, op="scale"),
-                    kd_noise=noise.uniform(0.8, 1.2, op="scale")),
-                "actuator_forcerange": config.Term(
-                    model_randomization.randomize_field, field="actuator_forcerange", pattern=motor_pattern,
-                    noise=noise.uniform(0.8, 1.2, op="scale")),
-                "motor_damping": config.Term(
-                    model_randomization.randomize_field, field="dof_damping", pattern=motor_pattern,
-                    noise=noise.uniform(0.8, 1.2, op="scale")),
+                **hand_sim.actuator_randomization(),
             },
         ),
     }
@@ -267,34 +193,4 @@ def rotate_env(n_states: int = 64) -> config.Environment:
     )
 
 
-@dataclasses.dataclass
-class RotateRunnerCfg(rsl_config.RslRlOnPolicyRunnerCfg):
-    obs_groups: dict[str, list[str]] = dataclasses.field(
-        default_factory=lambda: {"actor": ["policy"], "critic": ["critic"]})
-    nworld: int = 4096
-    max_iterations: int = 1500
-    num_steps_per_env: int = 24
-    save_interval: int = 50
-
-    def __post_init__(self):
-        for net in (self.actor, self.critic):
-            net.hidden_dims = (512, 256, 128)
-            net.obs_normalization = True
-            net.activation = "elu"
-        self.actor.distribution_cfg = rsl_config.RslRlDistributionCfg(init_std=1.0)
-        a = self.algorithm
-        a.value_loss_coef = 1.0
-        a.use_clipped_value_loss = True
-        a.clip_param = 0.2
-        a.entropy_coef = 0.005
-        a.num_learning_epochs = 5
-        a.num_mini_batches = 4
-        a.learning_rate = 1e-3
-        a.schedule = "adaptive"
-        a.gamma = 0.99
-        a.lam = 0.95
-        a.desired_kl = 0.01
-        a.max_grad_norm = 1.0
-
-
-env_registry.register(ENV_ID, RotateRunnerCfg(), env_cfg_fn=rotate_env)
+env_registry.register(ENV_ID, hand_sim.HandRunnerCfg(), env_cfg_fn=rotate_env)

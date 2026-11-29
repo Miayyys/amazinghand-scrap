@@ -3,18 +3,12 @@
 features 里用到的键：
   object/xpos (n,3)、object/xquat (n,4, wxyz)、object/joint_vel (n,6)：自由关节原始 qvel，
     前 3 维是世界系线速度，后 3 维是物体系角速度；
-  hand_state/joint_pos、hand_state/joint_vel (n,8)；hand/actuator_force (n,8)；
-  actions (n,8)、actions_history (n,H,8)。
+  通用的动作平滑、力矩惩罚在 hand_sim.py。
 """
 
 import torch
 
-
-def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """用单位四元数 q（wxyz）旋转向量 v。"""
-    w, u = q[..., :1], q[..., 1:]
-    t = 2.0 * torch.cross(u, v, dim=-1)
-    return v + w * t + torch.cross(u, t, dim=-1)
+from amazinghand.hand_sim import quat_rotate
 
 
 def object_axis(features) -> torch.Tensor:
@@ -70,14 +64,6 @@ def reward_object_offset(features, nominal_pos: tuple[float, float, float]):
 def reward_tilt(features, free_tilt: float):
     """倾斜超过 free_tilt（弧度）的部分。药瓶靠着手指时本来就斜 20° 左右。"""
     return -(object_tilt(features) - free_tilt).clamp(min=0.0)
-
-
-def reward_action_rate(features):
-    return -torch.sum((features["actions"] - features["actions_history"][:, 0]) ** 2, dim=-1)
-
-
-def reward_torque(features, torque_limit: float):
-    return -torch.sum((features["hand/actuator_force"] / torque_limit) ** 2, dim=-1)
 
 
 def reward_dropped(features, nominal_pos, max_offset: float, drop_height: float, max_tilt: float):
