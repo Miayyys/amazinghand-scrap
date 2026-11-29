@@ -14,6 +14,7 @@ from reaf.simulation import torch as sim_device
 from reaf.simulation.torch import flat_scene as config
 from reaf.simulation.torch import model_randomization
 from reaf.simulation.torch import noise
+from reaf.simulation.torch import TerminationResult
 from reaf.simulation.torch import processors
 
 from amazinghand.finger_space import ABD_RANGE, FLEX_RANGE, MOTOR_JOINTS
@@ -142,6 +143,15 @@ def reward_action_overshoot(features):
 
 def reward_torque(features, torque_limit: float = TORQUE_LIMIT):
     return -torch.sum((features["hand/actuator_force"] / torque_limit) ** 2, dim=-1)
+
+
+def terminate_if(features, condition, **params):
+    """把布尔条件 condition(features, **params) 换成 reaf 的"真正结束"（TERMINATE）。
+
+    终止项要返回 TerminationResult：1 是 TRUNCATE（时间到，PPO 会接着估计后面的价值），2 才是 TERMINATE。
+    直接返回布尔值的话 True 会被当成 1，掉落就被当成了时间到，策略感受不到掉落后拿不到后面的奖励。
+    """
+    return condition(features, **params).to(torch.int32) * int(TerminationResult.TERMINATE)
 
 
 @dataclasses.dataclass

@@ -1,0 +1,168 @@
+"""评估抓取策略：每个世界跑一个完整回合，按物体种类、甩动强度统计掉落率，可选录视频。
+
+用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--video out.mp4]
+检查点可以是文件或目录（取最新的）。视频是前 4 个世界拼在一起。
+"""
+
+import argparse
+import dataclasses
+import os
+from itertools import pairwise
+from pathlib import Path
+
+os.environ.setdefault("MUJOCO_GL", "egl")
+
+import imageio
+import mujoco
+import numpy as np
+import torch
+from mujoco_playground._src.rl import env_registry
+from mujoco_playground._src.rl.rsl_rl import checkpoint, vecenv_wrapper
+from rsl_rl import runners
+
+from amazinghand import grasp_env
+from amazinghand.grasp_mdp import finger_contacts
+from amazinghand.grasp_objects import KINDS, object_library
+
+PHASES = ("松手前", "松手后、甩动前", "甩动中")
+RENDER_FIELDS = ("geom_size", "geom_pos", "geom_quat", "geom_rgba", "geom_rbound", "geom_aabb")
+
+
+def _table(title, labels, groups, dropped, drop_phase):
+    print(f"\n{title}")
+    print(f"  {'':16s} {'数量':>5s} {'掉落率':>7s}   掉在：" + " / ".join(PHASES))
+    for lab, g in zip(labels, groups):
+        if g.sum() == 0:
+            continue
+        d = dropped & g
+        by_phase = " / ".join(f"{(d & (drop_phase == p)).sum() / g.sum():4.0%}" for p in range(3))
+        print(f"  {lab:16s} {g.sum():5d} {d.sum() / g.sum():7.0%}   {by_phase}")
+
+
+class Renderer:
+    """把 GPU 上前几个世界的状态（含各自的物体几何和 mocap）拷到 CPU 模型里渲染。"""
+
+    def __init__(self, sim, nworld, n_view=4, size=240):
+        self.sim, self.nworld, self.n_view = sim, nworld, n_view
+        self.model = sim.mj_model
+        self.data = mujoco.MjData(self.model)
+        self.r = mujoco.Renderer(self.model, size, size)
+        self.cam = mujoco.MjvCamera()
+        self.cam.lookat[:] = [0.04, 0.0, 0.2]
+        self.cam.distance, self.cam.azimuth, self.cam.elevation = 0.45, 150.0, -15.0
+        self.frames = []
+
+    def capture(self):
+        m, d, s = self.model, self.data, self.sim
+        row = []
+        for w in range(self.n_view):
+            for f in RENDER_FIELDS:
+                arr = getattr(s.model, f)
+                getattr(m, f)[:] = (arr[w] if arr.shape[0] == self.nworld else arr[0]).cpu().numpy().reshape(
+                    getattr(m, f).shape)
+            d.qpos[:] = s.data.qpos[w].cpu().numpy()
+            d.mocap_pos[:] = s.data.mocap_pos[w].cpu().numpy()
+            d.mocap_quat[:] = s.data.mocap_quat[w].cpu().numpy()
+            mujoco.mj_forward(m, d)
+            self.r.update_scene(d, self.cam)
+            row.append(self.r.render())
+        self.frames.append(np.concatenate(row, 1))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpt")
+    ap.add_argument("--nworld", type=int, default=1024)
+    ap.add_argument("--video", default=None)
+    args = ap.parse_args()
+
+    ckpt = Path(args.ckpt)
+    if ckpt.is_dir():
+        ckpt = Path(checkpoint.get_latest_checkpoint(ckpt))
+    device, n = "cuda:0", args.nworld
+
+    entry = env_registry.get(grasp_env.ENV_ID)
+    cfg = entry.runner_cfg
+    cfg.nworld = n
+    env = vecenv_wrapper.RslRlVecEnvWrapper(
+        entry.env_builder(nworld=n, device=device), clip_actions=cfg.clip_actions, cfg=cfg.vecenv_wrapper_cfg)
+    runner = runners.OnPolicyRunner(env, dataclasses.asdict(cfg), device=device)
+    runner.load(str(ckpt), map_location=device)
+    policy = runner.get_inference_policy(device=device)
+
+    reaf = env.unwrapped
+    layer = reaf.device_layer
+    sim = layer.sim
+    shape_dev, ho = layer.get_device("object_shape"), layer.get_device("handover")
+    contacts_dev = layer.get_device("contacts")
+
+    obs, _ = env.reset()
+    # 记下第一个回合的参数（之后结束的世界会自动重置，参数会变）
+    lib = object_library()
+    kind = np.array([KINDS.index(lib.kinds[i]) for i in shape_dev.asset_index.cpu().numpy()])
+    mass = lib.masses[shape_dev.asset_index.cpu().numpy()] * 1000
+    size = lib.half_extents[shape_dev.asset_index.cpu().numpy()].max(1) * 2000
+    amp, freq = ho.amp.cpu().numpy(), ho.freq.cpu().numpy()
+    acc_g = (amp[:, :3] * (2 * np.pi * freq[:, :3]) ** 2).max(1) / 9.81  # 平移最大加速度（g）
+    tilt = np.rad2deg(amp[:, 3:].max(1))
+
+    steps = int(grasp_env.EPISODE_SECS / grasp_env.CONTROL_DT)
+    alive = torch.ones(n, dtype=torch.bool, device=device)
+    dropped = torch.zeros(n, dtype=torch.bool, device=device)
+    drop_phase = torch.full((n,), -1, device=device)
+    thumb_rel, others_rel, n_rel = (torch.zeros(n, device=device) for _ in range(3))
+    acts = []
+    renderer = Renderer(sim, n) if args.video else None
+    with torch.inference_mode():
+        for k in range(steps):
+            phase = ho._phase[:, 0].clone()
+            a = policy(obs)
+            obs, _, dones, extras = env.step(a)
+            acts.append(a[alive].cpu().numpy())
+            # 掉落是 TERMINATE（time_outs 为假）；回合时间到是 TRUNCATE（time_outs 为真）
+            done = dones.bool()
+            newly = alive & done & ~extras["time_outs"].bool()
+            dropped |= newly
+            drop_phase = torch.where(newly, phase.long(), drop_phase)
+            alive &= ~done
+            # 松手后、还没掉的世界里手指的接触情况
+            live = alive & (ho._phase[:, 0] >= 1)
+            thumb, others = finger_contacts({"contacts/found": contacts_dev.get_measurements(sim)["contacts/found"]})
+            thumb_rel += thumb.float() * live
+            others_rel += others * live
+            n_rel += live.float()
+            if renderer and k % 2 == 0:
+                renderer.capture()
+
+    dropped, drop_phase = dropped.cpu().numpy(), drop_phase.cpu().numpy()
+    print(f"检查点：{ckpt}，{n} 个世界各一个回合（{grasp_env.EPISODE_SECS:.0f} 秒）")
+    print(f"总掉落率 {dropped.mean():.0%}；掉在 " + "、".join(
+        f"{name} {(drop_phase == p).mean():.0%}" for p, name in enumerate(PHASES)))
+    m = n_rel.clamp(min=1)
+    print(f"松手后没掉的时候：拇指接触 {(thumb_rel / m).mean():.0%} 的时间，其余手指平均 "
+          f"{(others_rel / m).mean():.2f} 根")
+
+    _table("按物体种类", KINDS, [kind == i for i in range(len(KINDS))], dropped, drop_phase)
+    edges = [0, 0.5, 1, 2, 4, 99]
+    _table("按甩动平移加速度（g）", [f"{lo}–{hi}" for lo, hi in pairwise(edges)],
+           [(acc_g >= lo) & (acc_g < hi) for lo, hi in pairwise(edges)], dropped, drop_phase)
+    te = [0, 5, 10, 15, 20, 26]
+    _table("按甩动最大转角（°）", [f"{lo}–{hi}" for lo, hi in pairwise(te)],
+           [(tilt >= lo) & (tilt < hi) for lo, hi in pairwise(te)], dropped, drop_phase)
+    se = [0, 60, 80, 100, 130, 200]
+    _table("按最大边长（mm）", [f"{lo}–{hi}" for lo, hi in pairwise(se)],
+           [(size >= lo) & (size < hi) for lo, hi in pairwise(se)], dropped, drop_phase)
+    me = [0, 30, 60, 120, 200, 300]
+    _table("按质量（g）", [f"{lo}–{hi}" for lo, hi in pairwise(me)],
+           [(mass >= lo) & (mass < hi) for lo, hi in pairwise(me)], dropped, drop_phase)
+
+    act = np.concatenate(acts)
+    print(f"\n动作：网络原始输出 |a| 均值 {np.abs(act).mean():.2f}，{(np.abs(act) > 1).mean():.0%} 超出 ±1")
+
+    if renderer:
+        imageio.mimsave(args.video, renderer.frames, fps=25)
+        print(f"视频：{args.video}（前 4 个世界）")
+
+
+if __name__ == "__main__":
+    main()

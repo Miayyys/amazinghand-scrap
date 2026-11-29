@@ -140,7 +140,7 @@ def rotate_env(n_states: int = 64) -> config.Environment:
         },
         rewards=rewards,
         metrics=metrics,
-        terminations={"dropped": config.Term(mdp.dropped, **drop_params)},
+        terminations={"dropped": config.Term(hand_sim.terminate_if, condition=mdp.dropped, **drop_params)},
     )
 
     devices = {

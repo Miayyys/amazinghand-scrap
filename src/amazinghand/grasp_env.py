@@ -321,7 +321,7 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         command_processors={"finger_delta": hand_sim.finger_actions(HOME_FLEX, HOME_ABD)},
         rewards=rewards,
         metrics=metrics,
-        terminations={"dropped": config.Term(mdp.dropped, max_offset=max_offset)},
+        terminations={"dropped": config.Term(hand_sim.terminate_if, condition=mdp.dropped, max_offset=max_offset)},
     )
 
     devices = {
