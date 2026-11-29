@@ -79,8 +79,10 @@ def main() -> None:
     print(f"{args.nworld} 个环境 × {args.seconds:.0f} 秒：结束（掉落或超时）{done_count} 次")
     print(f"绕竖直轴角速度 均值 {angvel.mean():.2f} rad/s，中位数 {np.median(angvel):.2f}；"
           f"每个环境转的圈数 中位数 {np.median(turns):.2f}，最少 {turns.min():.2f}")
-    print(f"动作 |a| 均值 {np.abs(act).mean():.2f}，相邻步变化 |Δa| 均值 {np.abs(np.diff(act, axis=0)).mean():.2f}"
-          f"（动作范围 ±1）")
+    clipped = np.clip(act, -1, 1)  # 环境里 DeltaActions 会把动作截到 ±1
+    print(f"动作（截到 ±1 后）|a| 均值 {np.abs(clipped).mean():.2f}，相邻步变化 |Δa| 均值 "
+          f"{np.abs(np.diff(clipped, axis=0)).mean():.2f}；网络原始输出 |a| 均值 {np.abs(act).mean():.2f}，"
+          f"{(np.abs(act) > 1).mean():.0%} 的输出超出 ±1")
 
 
 if __name__ == "__main__":
