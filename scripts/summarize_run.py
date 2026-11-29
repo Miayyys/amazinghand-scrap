@@ -7,17 +7,8 @@ import argparse
 
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-TAGS = [
-    "Train/mean_reward",
-    "Train/mean_episode_length",
-    "Metrics/angvel_z",
-    "Metrics/tilt_deg",
-    "reward_episode/weighted/rotate",
-    "reward_episode/weighted/dropped",
-    "reward_episode/weighted/object_offset",
-    "reward_episode/weighted/torque",
-    "Policy/mean_noise_std",
-]
+FIXED = ["Train/mean_reward", "Train/mean_episode_length", "Policy/mean_noise_std"]
+PREFIXES = ("Metrics/", "reward_episode/weighted/")  # 各任务自己的指标和加权奖励项，有什么就列什么
 
 
 def main() -> None:
@@ -29,8 +20,9 @@ def main() -> None:
     acc = EventAccumulator(args.run, size_guidance={"scalars": 0})
     acc.Reload()
     available = acc.Tags()["scalars"]
-    tags = [t for t in TAGS if t in available]
-    missing = [t for t in TAGS if t not in available]
+    wanted = FIXED + sorted(t for t in available if t.startswith(PREFIXES))
+    tags = [t for t in wanted if t in available]
+    missing = [t for t in FIXED if t not in available]
     if not tags:
         print("没有找到指标，现有的：", available)
         return

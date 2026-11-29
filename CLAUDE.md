@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 研究 AmazingHand 灵巧手：强化学习（RL）控制，以及 sim2real（从仿真迁移到真机）。
 
-当前目标是只用本体感知的手内转动物体。目标、分阶段路线和本机条件见 `docs/roadmap.md`，路线有变化时同步更新那份文件。
+当前目标是递物抓取：用摄像头和关节角，握住人递过来的各种物体，甩动也不掉。目标、分阶段路线和本机条件见 `docs/roadmap.md`，路线有变化时同步更新那份文件。
 
 ## 环境
 
@@ -29,6 +29,7 @@ PyTorch 用 pip 包自带的 CUDA 库，不用系统的 `/opt/cuda`。软件栈�
 - 对外接口一律用相对中位的弧度，零点和方向与仿真的 motor 关节一致。中位标定在 `real_hand.py` 的 `MIDDLE_POS_DEG`。
 - SCS0009 不支持 sync read，只能逐个读；sync write 可以用。
 - 使能扭矩前必须先把目标位置写成当前位置（`RealHand.enable_holding`），否则舵机会全速冲向寄存器里的旧目标。
+- 摄像头：`/dev/video2`（USB 2.0 Camera，MJPG 最高 1080p 30 帧），在手的正前方。`/dev/video0` 是笔记本自带摄像头。
 - 让真机动之前先告诉用户要做什么。
 
 ## 代码版本规范
