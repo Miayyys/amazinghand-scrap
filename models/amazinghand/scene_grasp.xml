@@ -33,6 +33,9 @@
       <attach model="hand" body="r_wrist_interface" prefix=""/>
     </body>
 
+    <!-- 学生策略的摄像头。位置和朝向由 student_camera.py 按世界随机设置并跟着手转，这里只是占位 -->
+    <camera name="student" pos="0.5 0 0.2" xyaxes="0 1 0 0 0 1" fovy="30"/>
+
     <body name="holder" mocap="true" pos="0.08 0 0.19"/>
     <body name="object" pos="0.08 0 0.19">
       <freejoint name="object"/>

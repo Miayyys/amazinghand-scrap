@@ -1,6 +1,7 @@
 """评估抓取策略：每个世界跑一个完整回合，按物体种类、搬运强度统计掉落率，可选录视频。
 
 用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--level 1.0] [--video out.mp4]
+      uv run python scripts/eval_grasp.py runs/student_v1 --student   # 评估看分割图的 student
 检查点可以是文件或目录（取最新的）。视频是前 4 个世界拼在一起。
 --level 固定搬运课程等级（每回合强度在 [0, level] 里均匀取），默认 1 即最强一档。
 """
@@ -21,7 +22,7 @@ from mujoco_playground._src.rl import env_registry
 from mujoco_playground._src.rl.rsl_rl import checkpoint, vecenv_wrapper
 from rsl_rl import runners
 
-from amazinghand import grasp_env
+from amazinghand import grasp_env, student
 from amazinghand.grasp_mdp import finger_contacts
 from amazinghand.grasp_objects import KINDS, object_library
 
@@ -94,10 +95,20 @@ def main() -> None:
     ap.add_argument("--nworld", type=int, default=1024)
     ap.add_argument("--video", default=None)
     ap.add_argument("--level", type=float, default=1.0)
+    ap.add_argument("--student", action="store_true", help="ckpt 是 train_student.py 存的 student")
     args = ap.parse_args()
 
     device, n = "cuda:0", args.nworld
-    ckpt, env, policy = load_env_and_policy(args.ckpt, n, args.level, device)
+    if args.student:
+        path = Path(args.ckpt)
+        if path.is_dir():
+            path = max(path.glob("student_*.pt"), key=lambda f: int(f.stem.split("_")[1]))
+        teacher = torch.load(path, map_location=device)["teacher"]
+        _, env, _ = load_env_and_policy(teacher, n, args.level, device)
+        policy = student.StudentAgent(env.unwrapped.device_layer.sim, student.load_student(path, device), seed=123)
+        ckpt = path
+    else:
+        ckpt, env, policy = load_env_and_policy(args.ckpt, n, args.level, device)
     reaf = env.unwrapped
     layer = reaf.device_layer
     sim = layer.sim
@@ -125,6 +136,8 @@ def main() -> None:
             phase = ho._phase[:, 0].clone()
             a = policy(obs)
             obs, _, dones, extras = env.step(a)
+            if args.student:
+                policy.reset(dones)
             acts.append(a[alive].cpu().numpy())
             # 掉落是 TERMINATE（time_outs 为假）；回合时间到是 TRUNCATE（time_outs 为真）
             done = dones.bool()
