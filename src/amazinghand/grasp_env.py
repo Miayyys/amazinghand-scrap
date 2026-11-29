@@ -225,7 +225,7 @@ class HandoverDevice(sim_device.Device):
 
     def _apply(self, data) -> None:
         t = data.time.to(self.t_release.dtype)
-        self.last_t = t
+        self.last_t.copy_(t)  # 要拷贝：data.time 是 float32 时 .to() 返回的就是它本身，重置时会被清零
         data.eq_active[:, self._eq] = t < self.t_release
         tau = t - self.t_shake
         s = (tau / 0.3).clamp(0.0, 1.0)
