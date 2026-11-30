@@ -28,7 +28,7 @@ RENDER = 112  # 仿真渲染分辨率（裁剪前）
 VIEW_HALF = 0.2  # 渲染时视场框住手周围的半高（米），要能装下整个底座和伸直的手指
 CROP_K = 1.25  # 裁剪框半边长 = CROP_K * sqrt(手的像素面积)
 MIN_HAND_FRAC = 0.002  # 手的面积小于整幅图的这个比例就当作没看到
-N_PROPRIO = 48  # teacher policy 观测的前 48 维：舵机角和历史动作（各 3 步）
+N_PROPRIO = 64  # teacher policy 观测的前 64 维：舵机角 [t-3..t] 和网络原始输出 [t-4..t-1]，各 4 帧（旧到新）
 
 
 def crop_masks(hand: torch.Tensor, obj: torch.Tensor, out: int = IMG, k: float = CROP_K):
@@ -236,6 +236,7 @@ class StudentPolicy(nn.Module):
         self.register_buffer("proprio_mean", torch.zeros(n_proprio))
         self.register_buffer("proprio_std", torch.ones(n_proprio))
         self.hidden = hidden
+        self.n_proprio = n_proprio
 
     def initial_state(self, n: int, device) -> torch.Tensor:
         return torch.zeros(1, n, self.hidden, device=device)
@@ -276,7 +277,7 @@ class StudentAgent:
             img = torch.cat([img[:, :1], torch.zeros_like(img[:, 1:])], 1)
         elif self.image == "blank":
             img, valid = torch.zeros_like(img), torch.zeros_like(valid)
-        a, self.h = self.net(img[None], valid[None], obs["policy"][None, :, :N_PROPRIO], self.h)
+        a, self.h = self.net(img[None], valid[None], obs["policy"][None, :, :self.net.n_proprio], self.h)
         return a[0]
 
     def reset(self, dones: torch.Tensor) -> None:
@@ -286,7 +287,9 @@ class StudentAgent:
 
 
 def load_student(path, device) -> StudentPolicy:
-    net = StudentPolicy().to(device)
-    net.load_state_dict(torch.load(path, map_location=device)["student"])
+    """本体感知的维数按检查点来（student_v1 只用了前 48 维：漏掉了最近两帧动作）。"""
+    state = torch.load(path, map_location=device)["student"]
+    net = StudentPolicy(n_proprio=state["proprio_mean"].shape[0]).to(device)
+    net.load_state_dict(state)
     net.eval()
     return net

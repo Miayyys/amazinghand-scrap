@@ -11,7 +11,8 @@
   记录存到 data/real/grasp_<时间>.npz 和同名 .mp4（叠加分割结果和 student 的 64×64 输入）。
 
 和仿真对齐的地方：
-- 本体感知按仿真的观测排列：舵机角 4 帧 [t-3..t]、网络原始输出 4 帧 [t-4..t-1]，取前 N_PROPRIO 维；
+- 本体感知按仿真的观测排列：舵机角 4 帧 [t-3..t]、网络原始输出 4 帧 [t-4..t-1]，取前 net.n_proprio 维
+  （新模型 64 维全用；student_v1 只用了前 48 维）；
   开始时舵机角历史全填当前读数、动作历史全 0（仿真重置时也是这样）。
 - 动作：flex/abd 目标 = 上一步目标 + ACTION_SCALE·clip(a, ±1)，在 FLEX_RANGE、ABD_RANGE 里限幅，从 HOME 开始积分。
 - GRU 状态在开始时清零；仿真回合一开始物体就在手心前，所以等看到物体再开始。
@@ -32,7 +33,7 @@ from amazinghand.finger_space import ABD_RANGE, FLEX_RANGE, to_motors
 from amazinghand.grasp_env import HOME_ABD, HOME_FLEX, HOME_MOTORS
 from amazinghand.hand_sim import ACTION_SCALE, CONTROL_DT
 from amazinghand.real_camera import CONFIG_PATH, Camera, SegConfig, compose
-from amazinghand.student import IMG, N_PROPRIO, load_student
+from amazinghand.student import IMG, load_student
 
 OUT = Path(__file__).resolve().parents[1] / "data" / "real"
 WIN = "real_grasp"
@@ -138,7 +139,7 @@ def run(args) -> None:
     # 预热（第一次调用 cuDNN 要选算法）
     h0 = net.initial_state(1, device)
     for _ in range(3):
-        policy(np.zeros((2, IMG, IMG), np.float32), False, np.zeros(N_PROPRIO, np.float32), h0)
+        policy(np.zeros((2, IMG, IMG), np.float32), False, np.zeros(net.n_proprio, np.float32), h0)
 
     cam = Camera(args.camera)
     if args.no_hand:
@@ -200,7 +201,7 @@ def run(args) -> None:
             q_hist = np.roll(q_hist, -1, 0)
             q_hist[-1] = q
             f = cam.latest()
-            prop = np.concatenate([q_hist.ravel(), a_hist.ravel()])[:N_PROPRIO]
+            prop = np.concatenate([q_hist.ravel(), a_hist.ravel()])[:net.n_proprio]
             a, h = policy(f.img, f.valid, prop, h)
             a_hist = np.roll(a_hist, -1, 0)
             a_hist[-1] = a

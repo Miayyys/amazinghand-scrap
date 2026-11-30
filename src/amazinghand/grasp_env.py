@@ -2,7 +2,8 @@
 
 - 场景：models/amazinghand/scene_grasp.xml。手竖着立在桌上，手心朝 +x。
 - 每个回合分三段：
-  1. 人拿着物体递到手心前（holder 的 weld 把物体定住），1.0–2.0 秒后用 0.2–0.4 秒逐渐松手
+  1. 人拿着物体递到手前（holder 的 weld 把物体定住）：一般递到手心前；小物体（最大边长 ≤ 45 mm）
+     80% 递到拇指和食指对捏的位置（指尖前），像人递小东西那样。1.0–2.0 秒后用 0.2–0.4 秒逐渐松手
      （weld 越来越软，最后关掉），像人感觉到对方握住了才慢慢放开。一半回合按人递东西的
      习惯摆朝向（最薄的方向朝手心），另一半完全随机；物体真实表面离手心 3–15 mm；
   2. 完全松手后手要自己握住，再过 0.5–1.0 秒；
@@ -15,7 +16,7 @@
 - 观测：policy 组是 teacher 用的，含本体感知和物体的特权信息；critic 组再加上阶段、接触力、手本身的
   运动（重力方向、速度）。真机不装 IMU，所以手本身的运动不给策略。
 - 奖励：接触（按每段持续贴住的时间）、拇指和其余部位两边夹住、松手后不掉（搬运越猛分越高）、相对滑动、
-  掉落、动作平滑、动作超出 ±1、接近堵转的力矩。
+  掉落、没碰到物体的手指弯曲（小物体用不着的手指就别握）、动作平滑、动作超出 ±1、接近堵转的力矩。
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from reaf.simulation.torch import noise
 
 from amazinghand import grasp_mdp as mdp
 from amazinghand import hand_sim
-from amazinghand.finger_space import to_motors
+from amazinghand.finger_space import FLEX_RANGE, to_motors
 from amazinghand.grasp_objects import object_library
 from amazinghand.hand_sim import CONTROL_DT, SIM_DT
 
@@ -55,6 +56,10 @@ SETTLE_TIME = 0.3  # 接触持续这么久才算贴住
 HOME_FLEX = np.deg2rad([-30.0, -30.0, -30.0, -30.0])
 HOME_ABD = np.zeros(4)
 HOME_MOTORS = to_motors(HOME_FLEX, HOME_ABD)
+# 拇指和食指对捏的手型（"OK" 手势）：只有食指的远节能碰到拇指的远节，中指最近也差 2 cm。
+# 用来定小物体递过来的位置（两个远节碰上的地方）。
+PINCH_FLEX = np.deg2rad([60.0, -30.0, -30.0, 30.0])
+PINCH_ABD = np.deg2rad([0.0, 0.0, 0.0, 20.0])
 
 # 接触传感器的顺序：每根手指近节、远节，最后是手掌。grasp_mdp 按这个顺序取拇指（finger4）。
 CONTACT_GEOMS = tuple(f"col_finger{k}_{seg}" for k in (1, 2, 3, 4) for seg in ("proximal", "distal")) + ("col_palm",)
@@ -66,11 +71,13 @@ class HomeState:
 
     qpos：完整 qpos（闭链的被动关节要和舵机角一致，所以重置时整段写入，再单独改物体位姿）；
     palm：手心参考点的世界坐标；thumb_top：张开的拇指最高点的高度；
+    pinch：对捏手型下拇指和食指远节相碰的点（世界坐标）；
     front_x：手掌和三根手指（不含拇指）前表面的 x 坐标，按 (y, z) 网格排列，没有手的格子是 -1；
     网格从 (FRONT_Y0, FRONT_Z0) 开始，间距 FRONT_STEP。
     """
     qpos: np.ndarray
     palm: np.ndarray
+    pinch: np.ndarray
     thumb_top: float
     front_x: np.ndarray
 
@@ -84,6 +91,17 @@ def home_state() -> HomeState:
     """在 CPU 上让张开的手稳定下来，再从手前方往 -x 打射线，量出手的前表面。"""
     model = mujoco.MjModel.from_xml_path(str(SCENE))
     data = mujoco.MjData(model)
+    # 先摆对捏手型，记下拇指和食指远节相碰的点（物体挪到远处放在地上，免得挡住手指）
+    data.eq_active[model.equality("holder_weld").id] = 0
+    data.qpos[model.joint("object").qposadr[0] + np.arange(3)] = [0.5, 0.5, 0.05]
+    data.ctrl[:] = to_motors(PINCH_FLEX, PINCH_ABD)
+    for _ in range(int(1.0 / model.opt.timestep)):
+        mujoco.mj_step(model, data)
+    fromto = np.zeros(6)
+    mujoco.mj_geomDistance(model, data, model.geom("col_finger4_distal").id, model.geom("col_finger1_distal").id,
+                           0.05, fromto)
+    pinch = (fromto[:3] + fromto[3:]) / 2
+    mujoco.mj_resetData(model, data)
     data.ctrl[:] = HOME_MOTORS
     for _ in range(int(1.0 / model.opt.timestep)):
         mujoco.mj_step(model, data)
@@ -108,7 +126,7 @@ def home_state() -> HomeState:
             dist = mujoco.mj_ray(model, data, pnt, np.array([-1.0, 0, 0]), groups, 1, -1, geomid)
             if dist >= 0:
                 front[i, j] = start_x - dist
-    return HomeState(data.qpos.copy(), data.site("palm").xpos.copy(), float(thumb_top), front)
+    return HomeState(data.qpos.copy(), data.site("palm").xpos.copy(), pinch, float(thumb_top), front)
 
 
 # ---------------- 设备 ----------------
@@ -246,6 +264,7 @@ class HandoverDevice(sim_device.Device):
         self.level = torch.zeros((n, 1), device=dev)  # 课程等级，只用来记录
         self.severity = torch.zeros((n, 1), device=dev)  # 本回合搬运强度 0–1，越猛"握住"的分越高
         self.max_angle = torch.zeros((n,), device=dev)  # 本回合各位姿相对竖直的最大转角（弧度），评估用
+        self.pinch = torch.zeros((n,), device=dev)  # 本回合物体递到对捏位置（1）还是手心前（0），评估用
         self.last_t = torch.zeros((n,), device=dev)  # 最近一个子步的仿真时间；重置时据此判断上个回合有没有撑满
         self.t_offset = torch.zeros((n,), device=dev)
         self._phase = torch.zeros((n, 1), device=dev)
@@ -401,6 +420,9 @@ class GraspResetter(environment.EnvironmentReset):
         gap: tuple[float, float] = (0.003, 0.015),
         lateral: float = 0.02,
         height: tuple[float, float] = (-0.015, 0.035),
+        pinch_max_size: float = 0.045,
+        p_pinch: float = 0.8,
+        pinch_jitter: float = 0.01,
         p_handover_pose: float = 0.5,
         max_perturb: float = np.deg2rad(20.0),
         t_release: tuple[float, float] = (1.0, 2.0),
@@ -422,7 +444,8 @@ class GraspResetter(environment.EnvironmentReset):
         update_every: int = 2000,
         episode_secs: float = EPISODE_SECS,
     ):
-        self._p = dict(gap=gap, lateral=lateral, height=height, p_handover_pose=p_handover_pose,
+        self._p = dict(gap=gap, lateral=lateral, height=height, pinch_max_size=pinch_max_size, p_pinch=p_pinch,
+                       pinch_jitter=pinch_jitter, p_handover_pose=p_handover_pose,
                        max_perturb=max_perturb, t_release=t_release, release_time=release_time,
                        hold_time=hold_time,
                        carry_box=carry_box, place_box=place_box, angle=angle, place_tilt=place_tilt,
@@ -438,6 +461,7 @@ class GraspResetter(environment.EnvironmentReset):
         dev = self._env.xpu_device
         self._qpos0 = torch.as_tensor(home.qpos, dtype=torch.float32, device=dev)
         self._palm = torch.as_tensor(home.palm, dtype=torch.float32, device=dev)
+        self._pinch = torch.as_tensor(home.pinch, dtype=torch.float32, device=dev)
         self._thumb_top = home.thumb_top
         self._front = torch.as_tensor(home.front_x, dtype=torch.float32, device=dev)
         self._ended = torch.zeros((), device=dev)
@@ -482,17 +506,22 @@ class GraspResetter(environment.EnvironmentReset):
                            _handover_quat(shape.axis_sizes, p["max_perturb"]), _random_quat(n, dev))
         # 位置按表面点算：横向和高度按物体实际范围的中心摆，最低点高过张开的拇指；
         # 再沿 x 推到每个表面点都在手的前表面（手掌是斜的）和手心参考点前方至少 gap 处。
+        # 递到对捏位置的小物体：中心对准对捏点（各方向 ±pinch_jitter），但同样不能贴进手里。
         pts = torch.einsum("nij,npj->npi", _quat_to_mat(quat), shape.surface_points)
         lo, hi = pts.amin(1), pts.amax(1)
-        y = self._palm[1] + u(-p["lateral"], p["lateral"]) - (lo[:, 1] + hi[:, 1]) / 2
-        z = torch.maximum(self._palm[2] + u(*p["height"]) - (lo[:, 2] + hi[:, 2]) / 2,
-                          self._thumb_top + 0.005 - lo[:, 2])
+        pinch = (2 * shape.half_extents.amax(-1) <= p["pinch_max_size"]) & (torch.rand(n, device=dev) < p["p_pinch"])
+        jit = p["pinch_jitter"]
+        cy = torch.where(pinch, self._pinch[1] + u(-jit, jit), self._palm[1] + u(-p["lateral"], p["lateral"]))
+        cz = torch.where(pinch, self._pinch[2] + u(-jit, jit), self._palm[2] + u(*p["height"]))
+        y = cy - (lo[:, 1] + hi[:, 1]) / 2
+        z = torch.maximum(cz - (lo[:, 2] + hi[:, 2]) / 2, self._thumb_top + 0.005 - lo[:, 2])
         iy = ((pts[..., 1] + y[:, None] - FRONT_Y0) / FRONT_STEP).round().long()
         iz = ((pts[..., 2] + z[:, None] - FRONT_Z0) / FRONT_STEP).round().long()
         inside = (iy >= 0) & (iy < FRONT_NY) & (iz >= 0) & (iz < FRONT_NZ)
         front = torch.where(inside, self._front[iy.clamp(0, FRONT_NY - 1), iz.clamp(0, FRONT_NZ - 1)], -1.0)
         front = torch.maximum(front, self._palm[0])
         x = (front - pts[..., 0]).amax(1) + u(*p["gap"])
+        x = torch.where(pinch, torch.maximum(x, self._pinch[0] + u(-jit, jit) - (lo[:, 0] + hi[:, 0]) / 2), x)
         pos = torch.stack([x, y, z], -1)
         obj = layer.get_device("object_world")
         obj.set_pos(env_mask, pos)
@@ -552,6 +581,7 @@ class GraspResetter(environment.EnvironmentReset):
             level=torch.full((n, 1), self.level, device=dev),
             severity=sev,
             max_angle=max_angle,
+            pinch=pinch.float(),
         )
 
 
@@ -604,6 +634,8 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "opposition": config.Reward(mdp.reward_opposition, settle_time=SETTLE_TIME, weight=0.5),
         "hold": config.Reward(mdp.reward_hold, carry_bonus=2.0, weight=1.0),
         "slip": config.Reward(mdp.reward_slip, weight=0.5),
+        "idle_fingers": config.Reward(mdp.reward_idle_fingers, home_flex=float(HOME_FLEX[0]),
+                                      max_flex=float(FLEX_RANGE[1]), weight=0.25),
         "dropped": config.Reward(mdp.reward_dropped, max_offset=max_offset, weight=50.0),
         "action_rate": config.Reward(hand_sim.reward_action_rate, weight=0.01),
         "action_overshoot": config.Reward(hand_sim.reward_action_overshoot, weight=1.0),
@@ -616,6 +648,8 @@ def grasp_env(n_objects: int = 128) -> config.Environment:
         "finger_contacts": config.Metric(mdp.metric_finger_contacts, reduce="mean"),
         "segments_in_contact": config.Metric(mdp.metric_segments_in_contact, reduce="mean"),
         "opposition": config.Metric(mdp.metric_opposition, reduce="mean"),
+        "idle_bend": config.Metric(mdp.reward_idle_fingers, home_flex=float(HOME_FLEX[0]),
+                                   max_flex=float(FLEX_RANGE[1]), reduce="mean"),
         "carry_level": config.Metric(mdp.metric_carry_level, reduce="mean"),
         "carry_severity": config.Metric(mdp.metric_carry_severity, reduce="mean"),
     }

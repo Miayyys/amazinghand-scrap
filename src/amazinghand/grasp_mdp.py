@@ -10,7 +10,8 @@ features 里用到的键：
   contacts/found、contacts/force：手指各段和手掌与物体的接触，以及每段对物体的合力（世界系，
     顺序见 grasp_env.CONTACT_GEOMS）；
   contact_time：每段持续接触了多少秒（一离开就清零）；
-  handover/level、handover/severity：搬运课程等级，以及本回合的搬运强度（0–1）。
+  handover/level、handover/severity：搬运课程等级，以及本回合的搬运强度（0–1）；
+  hand_state/joint_pos：8 个舵机角（仿真执行器顺序）。
 """
 
 import torch
@@ -162,6 +163,17 @@ def reward_slip(features):
     """松手后物体相对手的速度（m/s），越小抓得越稳。"""
     released = features["handover/phase"].reshape(-1) >= 1
     return -torch.linalg.norm(_rel_vel(features)[0], dim=-1) * released
+
+
+def reward_idle_fingers(features, home_flex: float, max_flex: float):
+    """食指、中指、无名指里没碰到物体的手指弯了多少（从张开 home_flex 到握满 max_flex 记 0–1），三指求和取负。
+    小物体捏在拇指和食指之间时，中指、无名指用不着，就别跟着握。"""
+    q = features["hand_state/joint_pos"]
+    flex = (q[:, 0:6:2] - q[:, 1:6:2]) / 2  # 舵机顺序 [f1m1, f1m2, f2m1, ...]，flex = (m1 - m2) / 2
+    c = _contact(features)
+    touching = torch.stack([c[:, a] | c[:, b] for a, b in FINGERS], 1)
+    bend = ((flex - home_flex) / (max_flex - home_flex)).clamp(0.0, 1.0)
+    return -(bend * ~touching).sum(1)
 
 
 def reward_dropped(features, max_offset: float):

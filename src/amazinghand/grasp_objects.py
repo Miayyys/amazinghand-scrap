@@ -2,6 +2,8 @@
 
 大小和重量参照用户手边的物体：药瓶（Ø51×65 mm，约 20 g）、耳机仓、鼠标（约 100 g）、手柄（约 15 cm、
 约 250 g）、玩偶。密度在 60–700 kg/m³ 之间按对数均匀取，质量限制在 8–280 g。
+每种形状里有 SMALL_FRACTION 的物体整体缩小到 SMALL_SCALE 倍（最小 1 cm 多，像笔帽、小零件），
+用来练拇指和食指对捏。
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ KINDS = ("box", "cylinder", "sphere", "capsule", "ellipsoid", "gamepad", "dumbbe
 MASS_RANGE = (0.008, 0.28)
 N_POINTS = 384
 DENSITY_RANGE = (60.0, 700.0)
+SMALL_FRACTION = 1 / 3
+SMALL_SCALE = (0.25, 0.6)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,10 +51,13 @@ def _fromto_capsule(body, a, b, r: float, **kw):
     return g
 
 
-def _build(kind: str, rng: np.random.Generator, rgba) -> mujoco.MjSpec:
+def _build(kind: str, rng: np.random.Generator, rgba, scale: float = 1.0) -> mujoco.MjSpec:
+    """scale：所有尺寸乘上这个倍数（小物体）。"""
     spec = mujoco.MjSpec()
     body = spec.worldbody.add_body(name="obj")
-    u = rng.uniform
+
+    def u(lo, hi):
+        return scale * rng.uniform(lo, hi)
     kw = dict(rgba=rgba)
     if kind == "box":
         h = np.sort([u(0.012, 0.035), u(0.015, 0.05), u(0.02, 0.075)])
@@ -80,7 +87,7 @@ def _build(kind: str, rng: np.random.Generator, rgba) -> mujoco.MjSpec:
         _add(body, "box", size=[t, w, b], pos=[-a + t, 0, 0], **kw)
     else:
         raise ValueError(kind)
-    density = float(np.exp(u(*np.log(DENSITY_RANGE))))
+    density = float(np.exp(rng.uniform(*np.log(DENSITY_RANGE))))
     for g in body.geoms:
         g.density = density
     return spec
@@ -156,7 +163,8 @@ def object_library(n: int = 128, seed: int = 0) -> ObjectLibrary:
     for i in range(n):
         kind = KINDS[i % len(KINDS)]
         rgba = [*rng.uniform(0.1, 0.95, 3), 1.0]
-        spec = _build(kind, rng, rgba)
+        small = (i // len(KINDS)) % round(1 / SMALL_FRACTION) == 0
+        spec = _build(kind, rng, rgba, rng.uniform(*SMALL_SCALE) if small else 1.0)
         model = spec.copy().compile()
         mass = model.body_mass[1]
         if not MASS_RANGE[0] <= mass <= MASS_RANGE[1]:  # 按比例改密度，让质量落进范围

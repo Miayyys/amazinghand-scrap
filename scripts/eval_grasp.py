@@ -23,7 +23,7 @@ from mujoco_playground._src.rl.rsl_rl import checkpoint, vecenv_wrapper
 from rsl_rl import runners
 
 from amazinghand import grasp_env, student
-from amazinghand.grasp_mdp import finger_contacts
+from amazinghand.grasp_mdp import FINGERS, THUMB, finger_contacts
 from amazinghand.grasp_objects import KINDS, object_library
 
 PHASES = ("松手前", "松手后、搬运前", "搬运中")
@@ -69,6 +69,23 @@ class Renderer:
             self.r.update_scene(d, self.cam)
             row.append(self.r.render())
         self.frames.append(np.concatenate(row, 1))
+
+
+def grasp_table(size, pinch_zone, dropped, seg_frac, pinch_frac, n_rel):
+    """按递物位置和物体大小看抓法：松手后（没掉的时候）各手指接触物体的时间比例，以及只用拇指+食指的比例。"""
+    print("\n抓法（松手后各手指接触物体的时间比例；捏 = 只有拇指和食指碰着）")
+    print(f"  {'':22s} {'数量':>5s} {'掉落率':>6s}   {'拇指':>5s} {'食指':>5s} {'中指':>5s} {'无名指':>5s}   {'捏':>5s}")
+    groups = [("对捏位置", pinch_zone & (size <= 45))]
+    edges = [0, 30, 45, 80, 200]
+    groups += [(f"手心前 {lo}–{hi} mm", ~pinch_zone & (size > lo) & (size <= hi)) for lo, hi in pairwise(edges)]
+    for name, g in groups:
+        if g.sum() == 0:
+            continue
+        w = g & (n_rel > 0)
+        f = seg_frac[w].mean(0) if w.any() else np.full(4, np.nan)
+        pf = pinch_frac[w].mean() if w.any() else np.nan
+        print(f"  {name:20s} {g.sum():5d} {dropped[g].mean():6.0%}   {f[3]:5.0%} {f[0]:5.0%} {f[1]:5.0%} {f[2]:5.0%}"
+              f"   {pf:5.0%}")
 
 
 def load_env_and_policy(ckpt: str, nworld: int, level: float, device: str = "cuda:0"):
@@ -126,12 +143,15 @@ def main() -> None:
     size = lib.half_extents[shape_dev.asset_index.cpu().numpy()].max(1) * 2000
     severity = ho.severity[:, 0].cpu().numpy()
     tilt = np.rad2deg(ho.max_angle.cpu().numpy())
+    pinch_zone = ho.pinch.cpu().numpy() > 0.5
 
     steps = int(grasp_env.EPISODE_SECS / grasp_env.CONTROL_DT)
     alive = torch.ones(n, dtype=torch.bool, device=device)
     dropped = torch.zeros(n, dtype=torch.bool, device=device)
     drop_phase = torch.full((n,), -1, device=device)
     thumb_rel, others_rel, n_rel = (torch.zeros(n, device=device) for _ in range(3))
+    seg_rel = torch.zeros(n, 4, device=device)  # 松手后每根手指（食指、中指、无名指、拇指）接触物体的步数
+    pinch_rel = torch.zeros(n, device=device)  # 只有拇指和食指碰着物体的步数
     acts = []
     renderer = Renderer(sim, n) if args.video else None
     with torch.inference_mode():
@@ -150,7 +170,12 @@ def main() -> None:
             alive &= ~done
             # 松手后、还没掉的世界里手指的接触情况
             live = alive & (ho._phase[:, 0] >= 1)
-            thumb, others = finger_contacts({"contacts/found": contacts_dev.get_measurements(sim)["contacts/found"]})
+            found = contacts_dev.get_measurements(sim)["contacts/found"]
+            thumb, others = finger_contacts({"contacts/found": found})
+            c = found.reshape(n, -1) > 0
+            per = torch.stack([c[:, a] | c[:, b] for a, b in (*FINGERS, THUMB)], 1).float()
+            seg_rel += per * live[:, None]
+            pinch_rel += (per[:, 3] * per[:, 0] * (1 - per[:, 1]) * (1 - per[:, 2])) * live
             thumb_rel += thumb.float() * live
             others_rel += others * live
             n_rel += live.float()
@@ -165,6 +190,8 @@ def main() -> None:
     print(f"松手后没掉的时候：拇指接触 {(thumb_rel / m).mean():.0%} 的时间，其余手指平均 "
           f"{(others_rel / m).mean():.2f} 根")
 
+    grasp_table(size, pinch_zone, dropped, (seg_rel / m[:, None]).cpu().numpy(), (pinch_rel / m).cpu().numpy(),
+                n_rel.cpu().numpy())
     _table("按物体种类", KINDS, [kind == i for i in range(len(KINDS))], dropped, drop_phase)
     edges = [0, 0.2, 0.4, 0.6, 0.8, 1.01]
     _table("按搬运强度", [f"{lo}–{hi}" for lo, hi in pairwise(edges)],
