@@ -1,7 +1,7 @@
 """抓取任务的物体库：随机大小的基本形状和几种组合形状，交给 MultiAssetDevice 按世界分配。
 
 大小和重量参照用户手边的物体：药瓶（Ø51×65 mm，约 20 g）、耳机仓、鼠标（约 100 g）、手柄（约 15 cm、
-约 250 g）、玩偶。密度在 60–700 kg/m³ 之间按对数均匀取，质量限制在 8–280 g。
+约 250 g）、玩偶、螺丝刀（tool：塑料握把加一根钢杆，重心偏在一头）。密度在 60–700 kg/m³ 之间按对数均匀取，质量限制在 8–280 g。
 每种形状里有 SMALL_FRACTION 的物体整体缩小到 SMALL_SCALE 倍（最小 1 cm 多，像笔帽、小零件），
 用来练拇指和食指对捏。
 """
@@ -15,10 +15,11 @@ import mujoco
 import numpy as np
 from reaf.simulation.torch import MultiAsset
 
-KINDS = ("box", "cylinder", "sphere", "capsule", "ellipsoid", "gamepad", "dumbbell", "lshape")
+KINDS = ("box", "cylinder", "sphere", "capsule", "ellipsoid", "gamepad", "dumbbell", "lshape", "tool")
 MASS_RANGE = (0.008, 0.28)
 N_POINTS = 384
 DENSITY_RANGE = (60.0, 700.0)
+STEEL_DENSITY = 7800.0
 SMALL_FRACTION = 1 / 3
 SMALL_SCALE = (0.25, 0.6)
 
@@ -85,11 +86,16 @@ def _build(kind: str, rng: np.random.Generator, rgba, scale: float = 1.0) -> muj
         a, b, t, w = u(0.025, 0.05), u(0.02, 0.045), u(0.008, 0.015), u(0.015, 0.03)
         _add(body, "box", size=[a, w, t], pos=[0, 0, -b + t], **kw)
         _add(body, "box", size=[t, w, b], pos=[-a + t, 0, 0], **kw)
+    elif kind == "tool":  # 螺丝刀：圆柱握把接一根细钢杆，沿 z 轴，包围盒中心在原点
+        rh, lh = u(0.01, 0.017), u(0.035, 0.06)  # 握把半径、半长
+        rs, ls = u(0.002, 0.004), u(0.025, 0.06)  # 杆半径、半长
+        _add(body, "cylinder", size=[rh, lh, 0], pos=[0, 0, -ls], **kw)
+        _add(body, "cylinder", size=[rs, ls, 0], pos=[0, 0, lh], name="shaft", **kw)
     else:
         raise ValueError(kind)
     density = float(np.exp(rng.uniform(*np.log(DENSITY_RANGE))))
     for g in body.geoms:
-        g.density = density
+        g.density = STEEL_DENSITY if g.name == "shaft" else density
     return spec
 
 

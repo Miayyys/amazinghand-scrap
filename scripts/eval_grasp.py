@@ -71,13 +71,16 @@ class Renderer:
         self.frames.append(np.concatenate(row, 1))
 
 
-def grasp_table(size, pinch_zone, dropped, seg_frac, pinch_frac, n_rel):
-    """按递物位置和物体大小看抓法：松手后（没掉的时候）各手指接触物体的时间比例，以及只用拇指+食指的比例。"""
+def grasp_table(size, pinch_zone, long_tilt, dropped, seg_frac, pinch_frac, n_rel):
+    """按递物位置、物体大小和朝向看抓法：松手后（没掉的时候）各手指接触物体的时间比例，以及只用拇指+食指的比例。
+    朝向看物体最长的轴：和竖直方向夹角 < 30° 算竖着，> 60° 算横着。"""
     print("\n抓法（松手后各手指接触物体的时间比例；捏 = 只有拇指和食指碰着）")
     print(f"  {'':22s} {'数量':>5s} {'掉落率':>6s}   {'拇指':>5s} {'食指':>5s} {'中指':>5s} {'无名指':>5s}   {'捏':>5s}")
     groups = [("对捏位置", pinch_zone & (size <= 45))]
     edges = [0, 30, 45, 80, 200]
     groups += [(f"手心前 {lo}–{hi} mm", ~pinch_zone & (size > lo) & (size <= hi)) for lo, hi in pairwise(edges)]
+    big = ~pinch_zone & (size > 45)
+    groups += [("手心前 >45 mm 竖着", big & (long_tilt < 30)), ("手心前 >45 mm 横着", big & (long_tilt > 60))]
     for name, g in groups:
         if g.sum() == 0:
             continue
@@ -144,6 +147,12 @@ def main() -> None:
     severity = ho.severity[:, 0].cpu().numpy()
     tilt = np.rad2deg(ho.max_angle.cpu().numpy())
     pinch_zone = ho.pinch.cpu().numpy() > 0.5
+    # 递过来时物体最长的轴和竖直方向的夹角（度）
+    q = sim.data.xquat[:, sim.mj_model.body("object").id]
+    R = grasp_env._quat_to_mat(q.float())
+    long_axis = shape_dev.axis_sizes.argmax(-1)
+    up = R[torch.arange(n, device=device), 2, long_axis].abs().clamp(max=1.0)
+    long_tilt = np.rad2deg(torch.acos(up).cpu().numpy())
 
     steps = int(grasp_env.EPISODE_SECS / grasp_env.CONTROL_DT)
     alive = torch.ones(n, dtype=torch.bool, device=device)
@@ -190,8 +199,8 @@ def main() -> None:
     print(f"松手后没掉的时候：拇指接触 {(thumb_rel / m).mean():.0%} 的时间，其余手指平均 "
           f"{(others_rel / m).mean():.2f} 根")
 
-    grasp_table(size, pinch_zone, dropped, (seg_rel / m[:, None]).cpu().numpy(), (pinch_rel / m).cpu().numpy(),
-                n_rel.cpu().numpy())
+    grasp_table(size, pinch_zone, long_tilt, dropped, (seg_rel / m[:, None]).cpu().numpy(),
+                (pinch_rel / m).cpu().numpy(), n_rel.cpu().numpy())
     _table("按物体种类", KINDS, [kind == i for i in range(len(KINDS))], dropped, drop_phase)
     edges = [0, 0.2, 0.4, 0.6, 0.8, 1.01]
     _table("按搬运强度", [f"{lo}–{hi}" for lo, hi in pairwise(edges)],
