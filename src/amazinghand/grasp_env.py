@@ -10,7 +10,7 @@
   3. 模拟拿着东西搬运：手依次经过 3 个搬运位姿（抬高 5–25 cm、前后左右移动、转一定角度），最后
      降到桌面附近（放下，但不松手），一直到 8 秒结束。每段都是起止平稳的 minimum-jerk 轨迹，段间
      随机停顿。每回合的搬运强度决定最大转角（15° → 180°）、最快速度和加速度；强度在 [0, level]
-     里取，level 按课程调整（撑满整个回合的比例高就加，低就减）。
+     里取，level 按课程调整（开始搬运的回合里撑到结束的比例高就加，低就减）。
 - 物体：grasp_objects.py 的物体库，每个并行世界一个（基本形状和组合形状，8–280 g）。
 - 控制和舵机模型与转动任务相同（hand_sim.py），指令延迟按真机实测放宽到 20–70 ms。
 - 观测：policy 组是 teacher 用的，含本体感知和物体的特权信息；critic 组再加上阶段、接触力、手本身的
@@ -410,8 +410,10 @@ class GraspResetter(environment.EnvironmentReset):
     """手回到张开姿态；物体出现在手心前方，不碰到手；抽取本回合的松手时间和搬运轨迹。
 
     搬运课程：每回合的强度 severity 在 [0, level] 里均匀取，(lo, hi) 形式的参数按 lo + (hi-lo)·severity
-    取上限：最大转角、最快线速度/加速度、最快角速度/角加速度。每结束 update_every 个回合统计一次
-    撑满整个回合的比例，高于 promote 就把 level 加 step，低于 demote 就减 step。
+    取上限：最大转角、最快线速度/加速度、最快角速度/角加速度。每结束 update_every 个开始了搬运的回合，
+    统计其中撑到回合结束的比例，高于 promote 就把 level 加 step，低于 demote 就减 step。
+    搬运前就掉了的回合不算：那是没握住，和搬运强度无关（小物体、螺丝刀这些难握的物体多了以后，
+    按全部回合算的话比例永远到不了 promote，课程会一直停在 0）。
     level 设成固定值并把 adaptive 设为 False 就不再调整（评估时用）。
     """
 
@@ -469,7 +471,8 @@ class GraspResetter(environment.EnvironmentReset):
 
     def _update_curriculum(self, handover: HandoverDevice, env_mask: torch.Tensor) -> None:
         c = self._cur
-        ended = env_mask & (handover.last_t > 0)  # 启动时的第一次重置不算
+        # 启动时的第一次重置不算；这时 handover 里还是上个回合的参数
+        ended = env_mask & (handover.last_t > 0) & (handover.last_t - handover.t_offset >= handover.t_carry)
         self._ended += ended.sum()
         self._survived += (ended & (handover.last_t >= c["episode_secs"] - 0.01)).sum()
         self._calls += 1
