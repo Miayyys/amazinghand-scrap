@@ -96,6 +96,8 @@ def main() -> None:
     ap.add_argument("--video", default=None)
     ap.add_argument("--level", type=float, default=1.0)
     ap.add_argument("--student", action="store_true", help="ckpt 是 train_student.py 存的 student")
+    ap.add_argument("--image", default="normal", choices=["normal", "no_object", "blank"],
+                    help="student 对照实验：物体通道清零（no_object）或整幅图清零（blank）")
     args = ap.parse_args()
 
     device, n = "cuda:0", args.nworld
@@ -105,7 +107,8 @@ def main() -> None:
             path = max(path.glob("student_*.pt"), key=lambda f: int(f.stem.split("_")[1]))
         teacher = torch.load(path, map_location=device)["teacher"]
         _, env, _ = load_env_and_policy(teacher, n, args.level, device)
-        policy = student.StudentAgent(env.unwrapped.device_layer.sim, student.load_student(path, device), seed=123)
+        policy = student.StudentAgent(env.unwrapped.device_layer.sim, student.load_student(path, device), seed=123,
+                                      image=args.image)
         ckpt = path
     else:
         ckpt, env, policy = load_env_and_policy(args.ckpt, n, args.level, device)

@@ -259,9 +259,12 @@ class StudentPolicy(nn.Module):
 class StudentAgent:
     """把摄像头、网络和 GRU 状态包成和 teacher 一样的 `policy(obs)` 接口，评估脚本用。
 
-    每次 env.step 之后要调用 `reset(dones)`：结束的世界重新随机摄像头、清空 GRU 状态。"""
+    每次 env.step 之后要调用 `reset(dones)`：结束的世界重新随机摄像头、清空 GRU 状态。
+    image：对照实验用。"normal" 正常；"no_object" 物体通道清零；"blank" 整幅图清零、valid 为假。"""
 
-    def __init__(self, sim, net: StudentPolicy, seed: int = 0):
+    def __init__(self, sim, net: StudentPolicy, seed: int = 0, image: str = "normal"):
+        assert image in ("normal", "no_object", "blank"), image
+        self.image = image
         self.cam = StudentCamera(sim, seed=seed)
         self.net = net
         self.h = net.initial_state(self.cam.n, self.cam.dev)
@@ -269,6 +272,10 @@ class StudentAgent:
 
     def __call__(self, obs):
         img, valid = self.cam.step()
+        if self.image == "no_object":
+            img = torch.cat([img[:, :1], torch.zeros_like(img[:, 1:])], 1)
+        elif self.image == "blank":
+            img, valid = torch.zeros_like(img), torch.zeros_like(valid)
         a, self.h = self.net(img[None], valid[None], obs["policy"][None, :, :N_PROPRIO], self.h)
         return a[0]
 

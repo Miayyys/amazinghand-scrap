@@ -55,7 +55,8 @@ class RealHand:
         return np.array([self.c.read_present_load(i)[0] for i in SERVO_IDS], dtype=float)
 
     # ---- 写 ----
-    def _write_goal(self, q_rel: np.ndarray) -> None:
+    def write_goal(self, q_rel: np.ndarray) -> None:
+        """下发目标位置（相对中位，弧度），不读回。闭环控制自己读位置时用。"""
         raw = np.clip(self.middle + q_rel, -SERVO_ABS_LIMIT, SERVO_ABS_LIMIT)
         self.c.sync_write_goal_position(SERVO_IDS, list(raw))
 
@@ -102,7 +103,7 @@ class RealHand:
         t0 = time.perf_counter()
         for k in range(T):
             log["t_cmd"][k] = time.perf_counter() - t0
-            self._write_goal(cmds[k])
+            self.write_goal(cmds[k])
             log["t_read"][k, 0] = time.perf_counter() - t0
             q = self.read_positions()
             log["t_read"][k, 1] = time.perf_counter() - t0
