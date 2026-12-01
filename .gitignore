@@ -4,3 +4,4 @@ __pycache__/
 MUJOCO_LOG.TXT
 data/
 runs/
+docs/roadmap.md

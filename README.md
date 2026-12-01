@@ -29,7 +29,7 @@
 - **Student**：输入是两通道分割图（手、物体），以手为中心裁成 64×64，加上舵机角和历史动作；网络是 CNN + GRU，用 DAgger 模仿 teacher。
 - **真机**：摄像头画面按颜色分割出手和物体，用的是和仿真相同的裁剪；50 Hz 闭环控制。
 
-细节和进展记录见 [`docs/roadmap.md`](docs/roadmap.md)，模型的修改见 [`models/amazinghand/README.md`](models/amazinghand/README.md)。
+模型相对上游的修改见 [`models/amazinghand/README.md`](models/amazinghand/README.md)。
 
 ## 复现
 
