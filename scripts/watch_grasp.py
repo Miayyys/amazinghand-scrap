@@ -1,6 +1,6 @@
 """在 MuJoCo 窗口里实时看抓取策略（Playground 自带的 play.py 查看器和 MuJoCo 4.0.1 不兼容）。
 
-用法：uv run python scripts/watch_grasp.py runs/grasp_teacher_v3 [--level 0.2] [--world 0]
+用法：uv run python scripts/watch_grasp.py runs/grasp_teacher [--level 0.2] [--world 0]
 检查点可以是文件或目录（取最新的）。窗口显示第 --world 个世界，回合结束后自动开始下一回合。
 每个世界的物体在启动时分配好就不变了，每回合只换朝向、位置和搬运轨迹；
 想看别的物体就换 --world。终端里打印每个回合的物体、搬运强度和结果。按 Ctrl+C 或关窗口退出。

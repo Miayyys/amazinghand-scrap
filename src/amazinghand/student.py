@@ -287,7 +287,7 @@ class StudentAgent:
 
 
 def load_student(path, device) -> StudentPolicy:
-    """本体感知的维数按检查点来（student_v1 只用了前 48 维：漏掉了最近两帧动作）。"""
+    """本体感知的维数按检查点来（早期的检查点只用了前 48 维）。"""
     state = torch.load(path, map_location=device)["student"]
     net = StudentPolicy(n_proprio=state["proprio_mean"].shape[0]).to(device)
     net.load_state_dict(state)

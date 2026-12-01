@@ -1,6 +1,4 @@
-"""训练策略（Playground 的 rsl-rl 训练入口，先注册 AmazingHandGrasp 和 AmazingHandRotate）。
-
-默认训练递物抓取（AmazingHandGrasp）；训练转动用 --env=AmazingHandRotate。
+"""训练 teacher 策略（Playground 的 rsl-rl 训练入口，先注册递物抓取环境 AmazingHandGrasp）。
 
 用法：uv run python scripts/train.py [--logdir runs/xxx] [--overrides '{"max_iterations": 100, "nworld": 1024}']
 其余参数和 `playground train rsl_rl` 相同。默认日志目录是 runs/<时间>。
@@ -20,7 +18,7 @@ from pathlib import Path
 from absl import app
 from mujoco_playground.rl.rsl_rl import train
 
-from amazinghand import grasp_env, rotate_env  # noqa: F401  导入即注册两个环境
+from amazinghand import grasp_env  # 导入即注册环境
 
 if __name__ == "__main__":
     if not any(a.startswith("--env") for a in sys.argv[1:]):

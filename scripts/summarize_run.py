@@ -1,6 +1,6 @@
 """从 TensorBoard 事件文件里打印一次训练的关键指标走势。
 
-用法：uv run python scripts/summarize_run.py runs/teacher_v0 [--points 8]
+用法：uv run python scripts/summarize_run.py runs/grasp_teacher [--points 8]
 """
 
 import argparse

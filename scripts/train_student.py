@@ -1,10 +1,10 @@
 """用 DAgger 训练看分割图的 student：student 自己控制手（开始一段时间混入 teacher 的动作），每一步都问
 teacher 该怎么动，用 teacher 的动作当标签做回归。
 
-用法：uv run python scripts/train_student.py runs/<teacher 目录或检查点> --logdir runs/student_v1 \
+用法：uv run python scripts/train_student.py runs/<teacher 目录或检查点> --logdir runs/student \
           [--nworld 1024] [--iters 1500] [--level 1.0]
 每 50 次迭代存 student_<迭代数>.pt；日志里的掉落率是已结束回合里掉落的比例（β=0 之后就是 student 自己的成绩）。
-评估：uv run python scripts/eval_grasp.py runs/student_v1 --student
+评估：uv run python scripts/eval_grasp.py runs/student --student
 """
 
 import argparse
