@@ -1,7 +1,7 @@
 """评估抓取策略：每个世界跑一个完整回合，按物体种类、搬运强度统计掉落率，可选录视频。
 
-用法：uv run python scripts/eval_grasp.py runs/grasp_teacher_v1 [--nworld 1024] [--level 1.0] [--video out.mp4]
-      uv run python scripts/eval_grasp.py runs/student_v1 --student   # 评估看分割图的 student
+用法：uv run python scripts/eval_grasp.py runs/grasp_teacher [--nworld 1024] [--level 1.0] [--video out.mp4]
+      uv run python scripts/eval_grasp.py runs/student --student   # 评估看分割图的 student
 检查点可以是文件或目录（取最新的）。视频是前 4 个世界拼在一起。
 --level 固定搬运课程等级（每回合强度在 [0, level] 里均匀取），默认 1 即最强一档。
 """
@@ -71,16 +71,19 @@ class Renderer:
         self.frames.append(np.concatenate(row, 1))
 
 
-def grasp_table(size, pinch_zone, long_tilt, dropped, seg_frac, pinch_frac, n_rel):
+def grasp_table(size, pinch_zone, long_tilt, kind, dropped, seg_frac, pinch_frac, n_rel):
     """按递物位置、物体大小和朝向看抓法：松手后（没掉的时候）各手指接触物体的时间比例，以及只用拇指+食指的比例。
-    朝向看物体最长的轴：和竖直方向夹角 < 30° 算竖着，> 60° 算横着。"""
+    朝向看物体最长的轴：和竖直方向夹角 < 30° 算竖着，> 60° 算横着。最后按物体种类各列一行。"""
     print("\n抓法（松手后各手指接触物体的时间比例；捏 = 只有拇指和食指碰着）")
     print(f"  {'':22s} {'数量':>5s} {'掉落率':>6s}   {'拇指':>5s} {'食指':>5s} {'中指':>5s} {'无名指':>5s}   {'捏':>5s}")
-    groups = [("对捏位置", pinch_zone & (size <= 45))]
+    groups = [("对捏位置", pinch_zone)]
     edges = [0, 30, 45, 80, 200]
     groups += [(f"手心前 {lo}–{hi} mm", ~pinch_zone & (size > lo) & (size <= hi)) for lo, hi in pairwise(edges)]
     big = ~pinch_zone & (size > 45)
     groups += [("手心前 >45 mm 竖着", big & (long_tilt < 30)), ("手心前 >45 mm 横着", big & (long_tilt > 60))]
+    groups += [(k, kind == i) for i, k in enumerate(KINDS)]
+    tool = kind == KINDS.index("tool")
+    groups += [("tool 竖着", tool & (long_tilt < 30)), ("tool 横着", tool & (long_tilt > 60))]
     for name, g in groups:
         if g.sum() == 0:
             continue
@@ -161,11 +164,15 @@ def main() -> None:
     thumb_rel, others_rel, n_rel = (torch.zeros(n, device=device) for _ in range(3))
     seg_rel = torch.zeros(n, 4, device=device)  # 松手后每根手指（食指、中指、无名指、拇指）接触物体的步数
     pinch_rel = torch.zeros(n, device=device)  # 只有拇指和食指碰着物体的步数
+    grasped = torch.zeros(n, device=device)  # 人是因为手抓稳了才松手（1）还是等到超时（0）
+    t_release = torch.zeros(n, device=device)
     acts = []
     renderer = Renderer(sim, n) if args.video else None
     with torch.inference_mode():
         for k in range(steps):
             phase = ho._phase[:, 0].clone()
+            grasped = torch.where(alive, ho.grasped, grasped)
+            t_release = torch.where(alive, ho.t_release, t_release)
             a = policy(obs)
             obs, _, dones, extras = env.step(a)
             if args.student:
@@ -195,11 +202,15 @@ def main() -> None:
     print(f"检查点：{ckpt}，{n} 个世界各一个回合（{grasp_env.EPISODE_SECS:.0f} 秒）")
     print(f"总掉落率 {dropped.mean():.0%}；掉在 " + "、".join(
         f"{name} {(drop_phase == p).mean():.0%}" for p, name in enumerate(PHASES)))
+    grasped, t_release = grasped.cpu().numpy() > 0.5, t_release.cpu().numpy()
+    for name, g in (("手抓稳后松手", grasped), ("等到超时才松手", ~grasped)):
+        if g.any():
+            print(f"{name} {g.mean():.0%}（松手时间中位 {np.median(t_release[g]):.1f} 秒），其中掉落 {dropped[g].mean():.0%}")
     m = n_rel.clamp(min=1)
     print(f"松手后没掉的时候：拇指接触 {(thumb_rel / m).mean():.0%} 的时间，其余手指平均 "
           f"{(others_rel / m).mean():.2f} 根")
 
-    grasp_table(size, pinch_zone, long_tilt, dropped, (seg_rel / m[:, None]).cpu().numpy(),
+    grasp_table(size, pinch_zone, long_tilt, kind, dropped, (seg_rel / m[:, None]).cpu().numpy(),
                 (pinch_rel / m).cpu().numpy(), n_rel.cpu().numpy())
     _table("按物体种类", KINDS, [kind == i for i in range(len(KINDS))], dropped, drop_phase)
     edges = [0, 0.2, 0.4, 0.6, 0.8, 1.01]

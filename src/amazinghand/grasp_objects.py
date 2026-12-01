@@ -4,6 +4,9 @@
 约 250 g）、玩偶、螺丝刀（tool：塑料握把加一根钢杆，重心偏在一头）。密度在 60–700 kg/m³ 之间按对数均匀取，质量限制在 8–280 g。
 每种形状里有 SMALL_FRACTION 的物体整体缩小到 SMALL_SCALE 倍（最小 1 cm 多，像笔帽、小零件），
 用来练拇指和食指对捏。
+
+每个物体还记下人递过来时让对方抓的部位（握持部位）：中心、粗细，以及物体其余部分相对它的方向。
+螺丝刀递的是握把，杆朝外；其余物体握持部位就是整个物体（中心在包围盒中心）。
 """
 
 from __future__ import annotations
@@ -31,6 +34,9 @@ class ObjectLibrary:
     half_extents: np.ndarray  # (n, 3) 物体系里包围盒的半边长（包围盒以物体系原点为中心）
     masses: np.ndarray  # (n,)
     surface_points: np.ndarray  # (n, N_POINTS, 3) 物体系里的表面采样点，摆放物体时用来算真实的最近表面
+    grip_center: np.ndarray  # (n, 3) 物体系里握持部位的中心
+    grip_away: np.ndarray  # (n, 3) 物体其余部分相对握持部位的方向（单位向量；握持部位就是整个物体时为 0）
+    grip_size: np.ndarray  # (n,) 握持部位要捏住的粗细（米），用来判断能不能两指捏
 
 
 def _add(body, kind: str, **kw):
@@ -52,14 +58,22 @@ def _fromto_capsule(body, a, b, r: float, **kw):
     return g
 
 
-def _build(kind: str, rng: np.random.Generator, rgba, scale: float = 1.0) -> mujoco.MjSpec:
-    """scale：所有尺寸乘上这个倍数（小物体）。"""
+@dataclasses.dataclass(frozen=True)
+class Grip:
+    center: np.ndarray
+    away: np.ndarray
+    size: float | None  # None：用整个物体的最大边长
+
+
+def _build(kind: str, rng: np.random.Generator, rgba, scale: float = 1.0) -> tuple[mujoco.MjSpec, Grip]:
+    """scale：所有尺寸乘上这个倍数（小物体）。返回模型和握持部位。"""
     spec = mujoco.MjSpec()
     body = spec.worldbody.add_body(name="obj")
 
     def u(lo, hi):
         return scale * rng.uniform(lo, hi)
     kw = dict(rgba=rgba)
+    grip = Grip(np.zeros(3), np.zeros(3), None)
     if kind == "box":
         h = np.sort([u(0.012, 0.035), u(0.015, 0.05), u(0.02, 0.075)])
         _add(body, "box", size=rng.permutation(h), **kw)
@@ -91,12 +105,13 @@ def _build(kind: str, rng: np.random.Generator, rgba, scale: float = 1.0) -> muj
         rs, ls = u(0.002, 0.004), u(0.025, 0.06)  # 杆半径、半长
         _add(body, "cylinder", size=[rh, lh, 0], pos=[0, 0, -ls], **kw)
         _add(body, "cylinder", size=[rs, ls, 0], pos=[0, 0, lh], name="shaft", **kw)
+        grip = Grip(np.array([0.0, 0.0, -ls]), np.array([0.0, 0.0, 1.0]), 2 * rh)
     else:
         raise ValueError(kind)
     density = float(np.exp(rng.uniform(*np.log(DENSITY_RANGE))))
     for g in body.geoms:
         g.density = STEEL_DENSITY if g.name == "shaft" else density
-    return spec
+    return spec, grip
 
 
 def _half_extents(model: mujoco.MjModel) -> np.ndarray:
@@ -165,12 +180,12 @@ def _surface_points(model: mujoco.MjModel, rng: np.random.Generator) -> np.ndarr
 @functools.cache
 def object_library(n: int = 128, seed: int = 0) -> ObjectLibrary:
     rng = np.random.default_rng(seed)
-    assets, kinds, extents, masses, points = [], [], [], [], []
+    assets, kinds, extents, masses, points, grips = [], [], [], [], [], []
     for i in range(n):
         kind = KINDS[i % len(KINDS)]
         rgba = [*rng.uniform(0.1, 0.95, 3), 1.0]
         small = (i // len(KINDS)) % round(1 / SMALL_FRACTION) == 0
-        spec = _build(kind, rng, rgba, rng.uniform(*SMALL_SCALE) if small else 1.0)
+        spec, grip = _build(kind, rng, rgba, rng.uniform(*SMALL_SCALE) if small else 1.0)
         model = spec.copy().compile()
         mass = model.body_mass[1]
         if not MASS_RANGE[0] <= mass <= MASS_RANGE[1]:  # 按比例改密度，让质量落进范围
@@ -183,7 +198,10 @@ def object_library(n: int = 128, seed: int = 0) -> ObjectLibrary:
         extents.append(_half_extents(model))
         masses.append(model.body_mass[1])
         points.append(_surface_points(model, rng))
-    return ObjectLibrary(tuple(assets), tuple(kinds), np.array(extents), np.array(masses), np.array(points))
+        grips.append(grip if grip.size is not None else Grip(grip.center, grip.away, 2 * extents[-1].max()))
+    return ObjectLibrary(tuple(assets), tuple(kinds), np.array(extents), np.array(masses), np.array(points),
+                         np.array([g.center for g in grips]), np.array([g.away for g in grips]),
+                         np.array([g.size for g in grips]))
 
 
 if __name__ == "__main__":

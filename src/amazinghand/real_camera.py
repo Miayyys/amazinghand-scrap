@@ -4,7 +4,8 @@
 - 只看 ROI 框里的像素（框住手和递物体的区域，排除两侧和手一样白的墙）。
 - 物体：色相在 obj_hue 范围内、饱和度够高的像素，取最大的连通块（再保留不小于它 20% 的块，
   物体可能被人手挡成几块）。默认色相 35–130（绿、青、蓝、紫），避开人手肤色（红橙）。
-  测试时要用颜色鲜艳的物体。
+  测试时要用颜色鲜艳的物体。obj_h_lo 大于 obj_h_hi 表示跨过 180/0 的红色段，这时要把 obj_s_min
+  调高（人手的饱和度比鲜红的塑料低）。
 - 手：低饱和度、够亮的像素（白色打印件，含底座），去掉物体后取最大连通块，再填满内部的洞
   （舵机、螺丝这些深色零件；仿真的分割图里它们也算手），最后挖掉被物体挡住的部分。
 - 以后可以换成 SAM 2 之类的分割模型，`segment` 的接口不变。
@@ -88,7 +89,11 @@ def segment(bgr: np.ndarray, cfg: SegConfig) -> tuple[np.ndarray, np.ndarray]:
     x0, y0, x1, y1 = cfg.roi
     roi[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)] = True
 
-    obj = roi & (H >= cfg.obj_h_lo) & (H <= cfg.obj_h_hi) & (S >= cfg.obj_s_min) & (V >= cfg.obj_v_min)
+    if cfg.obj_h_lo <= cfg.obj_h_hi:
+        hue = (H >= cfg.obj_h_lo) & (H <= cfg.obj_h_hi)
+    else:  # 跨过 180/0（红色）：lo..180 加 0..hi
+        hue = (H >= cfg.obj_h_lo) | (H <= cfg.obj_h_hi)
+    obj = roi & hue & (S >= cfg.obj_s_min) & (V >= cfg.obj_v_min)
     obj = cv2.morphologyEx(obj.astype(np.uint8), cv2.MORPH_OPEN, _K3)
     obj = cv2.morphologyEx(obj, cv2.MORPH_CLOSE, _K7).astype(bool)
     obj = _components(obj, int(cfg.min_obj_frac * h * w), keep_frac=0.2)

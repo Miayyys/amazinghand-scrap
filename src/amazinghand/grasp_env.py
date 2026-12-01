@@ -142,6 +142,7 @@ class ObjectShapeDevice(sim_device.MultiAssetDevice):
         self._masses: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
         self._points: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
         self._axis_sizes: torch.Tensor = None  # pyrefly: ignore[bad-assignment]
+        self._grip: dict[str, torch.Tensor] = {}
 
     def initialize(self, simulator) -> None:
         super().initialize(simulator)
@@ -150,6 +151,8 @@ class ObjectShapeDevice(sim_device.MultiAssetDevice):
         self._masses = torch.as_tensor(self._lib.masses, dtype=torch.float32, device=dev)[:, None]
         self._points = torch.as_tensor(self._lib.surface_points, dtype=torch.float32, device=dev)
         self._axis_sizes = self._points.amax(1) - self._points.amin(1)
+        self._grip = {k: torch.as_tensor(getattr(self._lib, f"grip_{k}"), dtype=torch.float32, device=dev)
+                      for k in ("center", "away", "size")}
 
     @property
     def asset_index(self) -> torch.Tensor:
@@ -168,6 +171,10 @@ class ObjectShapeDevice(sim_device.MultiAssetDevice):
     def axis_sizes(self) -> torch.Tensor:
         """(nworld, 3) 物体沿自身三个坐标轴的实际长度。"""
         return self._axis_sizes[self.asset_index]
+
+    def grip(self, key: str) -> torch.Tensor:
+        """各世界当前物体的握持部位：center (n, 3)、away (n, 3)、size (n,)，见 grasp_objects。"""
+        return self._grip[key][self.asset_index]
 
     def substep_measurements_spec(self):
         return {**super().substep_measurements_spec(),
@@ -218,8 +225,12 @@ def _min_jerk(u: torch.Tensor) -> torch.Tensor:
 
 class HandoverDevice(sim_device.Device):
     """递物和搬运。每个物理子步按各世界的时间：
+    - 人等手抓稳了才松手：拇指和另一根手指（食指、中指、无名指任一节）都以至少 grip_force 牛压着物体，
+      而且所有舵机关节都慢于 grip_speed rad/s（手指不再合拢），连续 stable_time 秒就算抓稳；再过 react
+      秒（人的反应时间）开始松手。一直没抓稳的话到 t_release 的初值（超时）也松手。
     - t < t_release 时启用 holder 的 weld（人还拿着物体）；之后 release_dur 秒内 weld 的时间常数
       从 RELEASE_TC[0] 按指数涨到 RELEASE_TC[1]（越来越软，相当于人慢慢松手），然后关掉；
+    - 松手结束后再过 hold_time 秒开始搬运（t_carry），松手时间提前时 t_carry 跟着提前；
     - t ≥ t_carry 后手（carrier，手通过 weld 跟着动）沿航点轨迹走：第 k 段从 seg_start[k] 开始，
       用时 seg_dur[k]，手心参考点从 wp_pos[k] 走到 wp_pos[k+1]，姿态从 wp_quat[k] 转到 wp_quat[k+1]。
       位姿都以手心参考点为准，转动也绕手心。
@@ -230,10 +241,13 @@ class HandoverDevice(sim_device.Device):
     搬运轨迹中间，物理会炸。检测到往前跳就把跳过的部分记进 t_offset，轨迹照样从头开始。
     """
 
-    def __init__(self, *, name: str = "", n_waypoints: int = N_WAYPOINTS):
+    def __init__(self, *, name: str = "", n_waypoints: int = N_WAYPOINTS, contact_sensor: str = "contacts",
+                 grip_force: float = 0.2, grip_speed: float = 0.5, stable_time: float = 0.2):
         self._name = name
         self._k = n_waypoints
         self._data = None
+        self._contact_sensor = contact_sensor
+        self._grip = dict(force=grip_force, speed=grip_speed, stable_time=stable_time)
 
     @property
     def name(self) -> str:
@@ -267,6 +281,20 @@ class HandoverDevice(sim_device.Device):
         self.pinch = torch.zeros((n,), device=dev)  # 本回合物体递到对捏位置（1）还是手心前（0），评估用
         self.last_t = torch.zeros((n,), device=dev)  # 最近一个子步的仿真时间；重置时据此判断上个回合有没有撑满
         self.t_offset = torch.zeros((n,), device=dev)
+        self.react = torch.zeros((n,), device=dev)
+        self.stable = torch.zeros((n,), device=dev)  # 已经连续抓稳了多少秒
+        self.grasped = torch.zeros((n,), device=dev)  # 本回合是因为抓稳才松手（1）还是超时（0），评估用
+        self._dt = float(mj.opt.timestep)
+        # 接触传感器每段 4 维：found、合力 xyz（见 grasp_env 里 contacts 设备的 fields）
+        adr = [int(mj.sensor(f"{self._contact_sensor}/{g}").adr[0]) for g in CONTACT_GEOMS]
+        self._force_idx = torch.tensor([a + 1 + i for a in adr for i in range(3)], device=dev)
+        self._thumb_seg = torch.tensor([i for i, g in enumerate(CONTACT_GEOMS) if g.startswith("col_finger4")],
+                                       device=dev)
+        self._finger_seg = torch.tensor(
+            [i for i, g in enumerate(CONTACT_GEOMS) if g.startswith(("col_finger1", "col_finger2", "col_finger3"))],
+            device=dev)
+        self._motor_dof = torch.tensor(
+            [int(mj.joint(f"finger{k}_motor{j}").dofadr[0]) for k in (1, 2, 3, 4) for j in (1, 2)], device=dev)
         self._phase = torch.zeros((n, 1), device=dev)
         self._ar = torch.arange(n, device=dev)
 
@@ -291,6 +319,7 @@ class HandoverDevice(sim_device.Device):
         self.t_offset = self.t_offset + torch.where(jump > 0.01, jump, 0.0)  # 往前跳：回合时间被随机拨过
         self.last_t.copy_(sim_t)  # 要拷贝：data.time 是 float32 时 .to() 返回的就是它本身，重置时会被清零
         t = sim_t - self.t_offset
+        self._check_grip(data, t)
         u_rel = ((t - self.t_release) / self.release_dur).clamp(0.0, 1.0)
         tc = RELEASE_TC[0] * (RELEASE_TC[1] / RELEASE_TC[0]) ** u_rel
         self._model.eq_solref[:, self._eq, 0] = tc.to(self._model.eq_solref.dtype)
@@ -307,6 +336,22 @@ class HandoverDevice(sim_device.Device):
         data.mocap_pos[:, self._carrier] = pos.to(data.mocap_pos.dtype)
         data.mocap_quat[:, self._carrier] = quat.to(data.mocap_quat.dtype)
         self._phase = ((t >= self.t_release).float() + (tau >= 0).float())[:, None]
+
+    def _check_grip(self, data, t: torch.Tensor) -> None:
+        """人还拿着物体时看手抓稳了没有，抓稳了就把松手时间提前到 react 秒后。"""
+        g = self._grip
+        n = t.shape[0]
+        force = torch.linalg.norm(data.sensordata[:, self._force_idx].view(n, -1, 3), dim=-1)
+        thumb = force[:, self._thumb_seg].amax(1) >= g["force"]
+        finger = force[:, self._finger_seg].amax(1) >= g["force"]
+        still = data.qvel[:, self._motor_dof].abs().amax(1) < g["speed"]
+        holding = t < self.t_release
+        self.stable = (self.stable + self._dt) * (thumb & finger & still & holding)
+        trig = (self.stable >= g["stable_time"]) & (t + self.react < self.t_release)
+        shift = torch.where(trig, t + self.react - self.t_release, 0.0)
+        self.t_release += shift
+        self.t_carry += shift
+        self.grasped = torch.where(trig, 1.0, self.grasped)
 
     def on_substep(self, simulator) -> None:
         self._apply(simulator.data)
@@ -407,7 +452,7 @@ def _quat_to_mat(q: torch.Tensor) -> torch.Tensor:
 
 
 class GraspResetter(environment.EnvironmentReset):
-    """手回到张开姿态；物体出现在手心前方，不碰到手；抽取本回合的松手时间和搬运轨迹。
+    """手回到张开姿态；物体出现在手心前方，不碰到手；抽取本回合松手的超时、人的反应时间和搬运轨迹。
 
     搬运课程：每回合的强度 severity 在 [0, level] 里均匀取，(lo, hi) 形式的参数按 lo + (hi-lo)·severity
     取上限：最大转角、最快线速度/加速度、最快角速度/角加速度。每结束 update_every 个开始了搬运的回合，
@@ -422,12 +467,13 @@ class GraspResetter(environment.EnvironmentReset):
         gap: tuple[float, float] = (0.003, 0.015),
         lateral: float = 0.02,
         height: tuple[float, float] = (-0.015, 0.035),
-        pinch_max_size: float = 0.045,
+        pinch_max_size: float = 0.045,  # 握持部位不超过这么粗才可能递到对捏点
         p_pinch: float = 0.8,
         pinch_jitter: float = 0.01,
-        p_handover_pose: float = 0.5,
+        p_handover_pose: float = 0.9,
         max_perturb: float = np.deg2rad(20.0),
-        t_release: tuple[float, float] = (1.0, 2.0),
+        release_timeout: tuple[float, float] = (2.5, 3.0),
+        react_time: tuple[float, float] = (0.1, 0.3),
         release_time: tuple[float, float] = (0.2, 0.4),
         hold_time: tuple[float, float] = (0.5, 1.0),
         carry_box: tuple[tuple[float, float], ...] = ((-0.15, 0.15), (-0.2, 0.2), (0.05, 0.25)),
@@ -448,7 +494,8 @@ class GraspResetter(environment.EnvironmentReset):
     ):
         self._p = dict(gap=gap, lateral=lateral, height=height, pinch_max_size=pinch_max_size, p_pinch=p_pinch,
                        pinch_jitter=pinch_jitter, p_handover_pose=p_handover_pose,
-                       max_perturb=max_perturb, t_release=t_release, release_time=release_time,
+                       max_perturb=max_perturb, release_timeout=release_timeout, react_time=react_time,
+                       release_time=release_time,
                        hold_time=hold_time,
                        carry_box=carry_box, place_box=place_box, angle=angle, place_tilt=place_tilt,
                        lin_vel=lin_vel, lin_acc=lin_acc, ang_vel=ang_vel, ang_acc=ang_acc, pause=pause)
@@ -507,24 +554,33 @@ class GraspResetter(environment.EnvironmentReset):
         shape = layer.get_device("object_shape")
         quat = torch.where((torch.rand(n, 1, device=dev) < p["p_handover_pose"]),
                            _handover_quat(shape.axis_sizes, p["max_perturb"]), _random_quat(n, dev))
-        # 位置按表面点算：横向和高度按物体实际范围的中心摆，最低点高过张开的拇指；
-        # 再沿 x 推到每个表面点都在手的前表面（手掌是斜的）和手心参考点前方至少 gap 处。
-        # 递到对捏位置的小物体：中心对准对捏点（各方向 ±pinch_jitter），但同样不能贴进手里。
-        pts = torch.einsum("nij,npj->npi", _quat_to_mat(quat), shape.surface_points)
+        # 有指定握持部位的物体（螺丝刀的握把）：人递的是握持部位，物体其余部分（杆）不朝下
+        # （朝下会顶到拇指，摆放时就只能整个抬高，握把对不准）。
+        away = shape.grip("away")
+        flip = torch.einsum("nij,nj->ni", _quat_to_mat(quat), away)[:, 2] < -0.5
+        quat = torch.where(flip[:, None], _quat_mul(torch.tensor([0.0, 1.0, 0.0, 0.0], device=dev).expand(n, 4), quat),
+                           quat)
+        # 位置按表面点算：横向和高度让握持部位的中心（没有指定握持部位时是物体实际范围的中心）对准目标，
+        # 最低点高过张开的拇指；再沿 x 推到每个表面点都在手的前表面（手掌是斜的）和手心参考点前方至少 gap 处。
+        # 握持部位够细的物体：握持部位中心对准对捏点（各方向 ±pinch_jitter），但同样不能贴进手里。
+        R = _quat_to_mat(quat)
+        pts = torch.einsum("nij,npj->npi", R, shape.surface_points)
         lo, hi = pts.amin(1), pts.amax(1)
-        pinch = (2 * shape.half_extents.amax(-1) <= p["pinch_max_size"]) & (torch.rand(n, device=dev) < p["p_pinch"])
+        has_grip = (away != 0).any(-1, keepdim=True)
+        off = torch.where(has_grip, torch.einsum("nij,nj->ni", R, shape.grip("center")), (lo + hi) / 2)
+        pinch = (shape.grip("size") <= p["pinch_max_size"]) & (torch.rand(n, device=dev) < p["p_pinch"])
         jit = p["pinch_jitter"]
         cy = torch.where(pinch, self._pinch[1] + u(-jit, jit), self._palm[1] + u(-p["lateral"], p["lateral"]))
         cz = torch.where(pinch, self._pinch[2] + u(-jit, jit), self._palm[2] + u(*p["height"]))
-        y = cy - (lo[:, 1] + hi[:, 1]) / 2
-        z = torch.maximum(cz - (lo[:, 2] + hi[:, 2]) / 2, self._thumb_top + 0.005 - lo[:, 2])
+        y = cy - off[:, 1]
+        z = torch.maximum(cz - off[:, 2], self._thumb_top + 0.005 - lo[:, 2])
         iy = ((pts[..., 1] + y[:, None] - FRONT_Y0) / FRONT_STEP).round().long()
         iz = ((pts[..., 2] + z[:, None] - FRONT_Z0) / FRONT_STEP).round().long()
         inside = (iy >= 0) & (iy < FRONT_NY) & (iz >= 0) & (iz < FRONT_NZ)
         front = torch.where(inside, self._front[iy.clamp(0, FRONT_NY - 1), iz.clamp(0, FRONT_NZ - 1)], -1.0)
         front = torch.maximum(front, self._palm[0])
         x = (front - pts[..., 0]).amax(1) + u(*p["gap"])
-        x = torch.where(pinch, torch.maximum(x, self._pinch[0] + u(-jit, jit) - (lo[:, 0] + hi[:, 0]) / 2), x)
+        x = torch.where(pinch, torch.maximum(x, self._pinch[0] + u(-jit, jit) - off[:, 0]), x)
         pos = torch.stack([x, y, z], -1)
         obj = layer.get_device("object_world")
         obj.set_pos(env_mask, pos)
@@ -535,7 +591,7 @@ class GraspResetter(environment.EnvironmentReset):
         self._update_curriculum(handover, env_mask)
 
         # 搬运轨迹：强度 severity∈[0, level]。
-        t_rel = u(*p["t_release"])
+        t_rel = u(*p["release_timeout"])
         rel_dur = u(*p["release_time"])
         sev = u(0.0, self.level, 1)
 
@@ -574,6 +630,9 @@ class GraspResetter(environment.EnvironmentReset):
         handover.set_episode(
             env_mask,
             t_release=t_rel,
+            react=u(*p["react_time"]),
+            stable=torch.zeros(n, device=dev),
+            grasped=torch.zeros(n, device=dev),
             release_dur=rel_dur,
             t_carry=t_rel + rel_dur + u(*p["hold_time"]),
             wp_pos=wp_pos,

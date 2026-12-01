@@ -3,22 +3,29 @@
 用法：
   uv run python scripts/real_grasp.py preview
       只开摄像头，调分割：拖动滑条改阈值，r 框选 ROI，s 保存到 data/real/camera.json，q 退出。
-  uv run python scripts/real_grasp.py run runs/student_v1 [--seconds 10] [--no-hand]
+  uv run python scripts/real_grasp.py run runs/student [--seconds 10] [--no-hand]
       手先 2 秒移到张开的 HOME 姿态。把物体拿到手心前（离手心 1 cm 左右、高过拇指，和仿真一样），
       看到物体连续 0.5 秒后自动开始（空格或终端回车强制开始）。策略跑 --seconds 秒后手指停在
       最后的位置，按 o 或终端回车（或等 --hold_max 秒）张开手、关扭矩。按键要先点一下图像窗口让它有焦点。任何时候按 q / Esc 中止：张开、关扭矩。
       --no-hand：不连舵机，假设舵机完全跟上指令，只看策略对画面的反应。
-  记录存到 data/real/grasp_<时间>.npz 和同名 .mp4（叠加分割结果和 student 的 64×64 输入）。
+  uv run python scripts/real_grasp.py grip [pinch2|pinch3|tripod|oppose|fist] [--close_time 1.0]
+      不用策略，测这只手能不能用固定手型拿住物体（和仿真里的脚本测试对照）。手先张开，
+      把物体拿到位置上（pinch2/pinch3/tripod/oppose 放在拇指和食指、中指指尖之间，fist 放在手心前），终端按回车，
+      手指 --close_time 秒合到过闭合的手型（被物体挡住就停在物体上），再松开你的手，看物体掉不掉；
+      再按回车张开，可以接着测下一个，输入 q 回车结束。负载持续超过 --max_load 达 --max_load_time 秒自动张开。
+  记录存到 data/real/grasp_<时间>.npz、同名 .mp4（叠加分割结果和 student 的 64×64 输入）和 _cam.mp4
+  （原始画面，可以做展示）。视频从开始前 3 秒（递物体的过程）录到张开手，回放速度和真实一致。
 
 和仿真对齐的地方：
 - 本体感知按仿真的观测排列：舵机角 4 帧 [t-3..t]、网络原始输出 4 帧 [t-4..t-1]，取前 net.n_proprio 维
-  （新模型 64 维全用；student_v1 只用了前 48 维）；
+  （维数按检查点里存的 n_proprio）；
   开始时舵机角历史全填当前读数、动作历史全 0（仿真重置时也是这样）。
 - 动作：flex/abd 目标 = 上一步目标 + ACTION_SCALE·clip(a, ±1)，在 FLEX_RANGE、ABD_RANGE 里限幅，从 HOME 开始积分。
 - GRU 状态在开始时清零；仿真回合一开始物体就在手心前，所以等看到物体再开始。
 """
 
 import argparse
+import collections
 import dataclasses
 import sys
 import threading
@@ -119,6 +126,87 @@ class FakeHand:
         pass
 
 
+D = np.deg2rad
+# 固定手型：flex [食指, 中指, 无名指, 拇指]，abd 同序。都比碰上物体所需的角度多弯一些，靠舵机的力压住物体。
+GRIPS = {
+    "pinch2": (D([90, -30, -30, 50]), D([0, 0, 0, 20])),
+    "pinch3": (D([90, 90, -30, 50]), D([0, 0, 0, 20])),
+    "fist": (D([90, 90, 90, 50]), D([0, 0, 0, 20])),
+    # 食指、中指往中间并拢（abd -20° / +20°），拇指顶在两指之间。仿真里拇指和中指远节最近只有约 2 cm，
+    # 所以适合 2.5–3.5 cm 粗的东西
+    "tripod": (D([60, 60, -30, 60]), D([-20, 20, 0, 20])),
+    # 拇指侧摆到舵机极限（70°，motor1 到 90°），拇指尖挪到食指和中指之间偏食指的位置，中指往拇指这边摆
+    "oppose": (D([85, 75, -30, 20]), D([0, -15, 0, 70])),
+}
+
+
+def grip(args) -> None:
+    from amazinghand.real_hand import RealHand
+
+    target = to_motors(*GRIPS[args.grip])
+    hand = RealHand(args.port)
+    lines = []
+    threading.Thread(target=lambda: [lines.append(ln.strip()) for ln in sys.stdin], daemon=True).start()
+
+    def wait_enter() -> str:
+        while not lines:
+            time.sleep(0.02)
+        return lines.pop(0)
+
+    move = dict(max_load=args.max_load, max_load_time=args.max_load_time, max_track_err=np.pi)
+    try:
+        q0 = hand.enable_holding()
+        print(f"使能扭矩，当前舵机角(°) {np.round(np.rad2deg(q0), 1)}；2 秒移到张开的手型")
+        hand.move_to(HOME_MOTORS, 2.0)
+        where = {"pinch2": "拇指和食指指尖之间", "pinch3": "拇指和食指指尖之间", "tripod": "拇指和并拢的食指、中指指尖之间",
+                 "oppose": "拇指和食指、中指指尖之间",
+                 "fist": "手心前"}[args.grip]
+        while True:
+            print(f"\n[{args.grip}] 把物体拿到{where}，回车合拢（q 回车结束）")
+            if wait_enter() == "q":
+                break
+            hand.move_to(target, args.close_time, **move)
+            print("合好了，松开你的手看物体掉不掉；回车张开")
+            over = np.zeros(8)
+            peak = np.zeros(8)
+            last = time.perf_counter()
+            while not lines:
+                load = np.abs(hand.read_loads())
+                now = time.perf_counter()
+                peak = np.maximum(peak, load)
+                over = np.where(load > args.max_load, over + now - last, 0.0)
+                last = now
+                if over.max() >= args.max_load_time:
+                    print(f"负载持续过高 {load.astype(int)}，自动张开")
+                    break
+                time.sleep(0.1)
+            if lines:
+                lines.pop(0)
+            q = hand.read_positions()
+            print(f"保持期间最大负载（食指/中指/无名指/拇指 ×2）：{peak.astype(int)}")
+            print(f"停住的手指角度 flex(°)：{np.round(np.rad2deg((q[0::2] - q[1::2]) / 2), 0)}")
+            hand.move_to(HOME_MOTORS, 1.0, read_load=False)
+    except KeyboardInterrupt:
+        print("中止")
+    finally:
+        print("张开手、关扭矩")
+        try:
+            hand.move_to(HOME_MOTORS, 1.5, read_load=False)
+        finally:
+            hand.set_torque(False)
+            hand.close()
+
+
+def write_video(path: Path, frames: list, idx: int, fps: int = 20) -> None:
+    """frames 是 (画面时间, 叠加画面, 原始画面)，按画面时间重采样成 fps 帧/秒，回放速度和真实一致。"""
+    ts = np.array([fr[0] for fr in frames])
+    hh, ww = frames[0][idx].shape[:2]
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (ww, hh))
+    for t in np.arange(ts[0], ts[-1], 1.0 / fps):
+        vw.write(frames[np.searchsorted(ts, t, side="right") - 1][idx])
+    vw.release()
+
+
 def run(args) -> None:
     if not CONFIG_PATH.exists():
         sys.exit(f"还没有分割设置（{CONFIG_PATH}）。先跑 preview，框好 ROI 按 s 保存。")
@@ -153,7 +241,8 @@ def run(args) -> None:
 
     log = {k: [] for k in ("t", "phase", "q", "a", "target", "load", "img", "valid", "cam_seq", "cam_age",
                            "step_ms")}
-    frames = []  # (t, 叠加后的画面)
+    # (画面时间, 叠加后的画面, 原始画面)；等物体时只留最近 3 秒，录下递过来的过程
+    frames = collections.deque(maxlen=90)
     last_seq = -1
     t0 = time.perf_counter()
 
@@ -176,12 +265,17 @@ def run(args) -> None:
             f = cam.latest()
             obj_px = float(f.img[1].sum())
             seen = seen + 1 if (f.valid and obj_px >= args.min_obj_px) else 0
-            _, k = show(f, f"WAITING  object px {obj_px:.0f}")
+            vis, k = show(f, f"WAITING  object px {obj_px:.0f}")
+            if f.seq != last_seq:
+                last_seq = f.seq
+                frames.append((f.t, vis, f.bgr))
             if k in (ord("q"), 27):
                 raise KeyboardInterrupt
             if seen >= 0.5 / 0.03 or k == ord(" ") or enter.take():
                 break
             time.sleep(0.03)
+
+        frames = list(frames)
 
         # ---- 策略闭环 ----
         print(f"开始！策略跑 {args.seconds} 秒")
@@ -224,7 +318,7 @@ def run(args) -> None:
             if f.seq != last_seq and k % 2 == 0:  # 显示和录像约 25 Hz
                 last_seq = f.seq
                 vis, key = show(f, f"POLICY {t_k - t_start:4.1f}s  max load {np.abs(load).max():.0f}")
-                frames.append(vis)
+                frames.append((f.t, vis, f.bgr))
                 if key in (ord("q"), 27):
                     stop_reason = "按键中止"
                     break
@@ -259,7 +353,7 @@ def run(args) -> None:
                                    "  [o] open")
                 if f.seq != last_seq:
                     last_seq = f.seq
-                    frames.append(vis)
+                    frames.append((f.t, vis, f.bgr))
                 if key in (ord("o"), ord("q"), 27) or enter.take():
                     break
                 time.sleep(0.03)
@@ -283,15 +377,12 @@ def run(args) -> None:
                         seg_cfg=str(dataclasses.asdict(cam.cfg)),
                         **{k: np.array(v) for k, v in log.items()})
     if frames:
-        hh, ww = frames[0].shape[:2]
-        vw = cv2.VideoWriter(str(stem.with_suffix(".mp4")), cv2.VideoWriter_fourcc(*"mp4v"), 20, (ww, hh))
-        for fr in frames:
-            vw.write(fr)
-        vw.release()
+        write_video(stem.with_suffix(".mp4"), frames, 1)
+        write_video(stem.with_name(stem.name + "_cam.mp4"), frames, 2)
     step = np.array(log["step_ms"])
     age = np.array(log["cam_age"])[np.array(log["phase"]) == 1]
     loads = np.abs(np.array(log["load"]))
-    print(f"记录：{stem}.npz / .mp4")
+    print(f"记录：{stem}.npz / .mp4（叠加分割）/ _cam.mp4（原始画面）")
     if len(step):
         print(f"每步耗时 ms：中位 {np.median(step):.1f}，最大 {step.max():.1f}（{(step > 20).mean():.0%} 超过 20 ms）")
     if len(age):
@@ -314,8 +405,14 @@ def main() -> None:
     r.add_argument("--max_load", type=float, default=900.0)
     r.add_argument("--max_load_time", type=float, default=3.0, help="负载持续超过 max_load 这么久就停")
     r.add_argument("--hold_max", type=float, default=20.0)
+    g = sub.add_parser("grip")
+    g.add_argument("grip", nargs="?", default="pinch2", choices=list(GRIPS))
+    g.add_argument("--close_time", type=float, default=1.0)
+    g.add_argument("--port", default="/dev/ttyACM0")
+    g.add_argument("--max_load", type=float, default=900.0)
+    g.add_argument("--max_load_time", type=float, default=3.0)
     args = ap.parse_args()
-    {"preview": preview, "run": run}[args.cmd](args)
+    {"preview": preview, "run": run, "grip": grip}[args.cmd](args)
 
 
 if __name__ == "__main__":
